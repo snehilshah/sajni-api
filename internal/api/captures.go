@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/rs/zerolog/log"
 
@@ -230,6 +231,11 @@ func captureTransaction(deps Deps) http.HandlerFunc {
 			channel = strings.ToLower(strings.TrimSpace(b.Sender))
 			if c := strings.ToLower(strings.TrimSpace(b.Channel)); c != "" {
 				channel = c
+			} else if t := appTitle(b.Text); t != "" {
+				// One app, several notifications for one payment (POP's
+				// "₹34.2 credited" and "₹34.2 received on POP"): each
+				// title is its own reporter, like a mail app's subjects.
+				channel += "/" + t
 			}
 		}
 		if b.SenderLabel == "" {
@@ -534,7 +540,12 @@ func captureTransaction(deps Deps) http.HandlerFunc {
 			if receipt {
 				copyRef = ""
 			}
-			if id, label, ok, err := copyFromOtherChannel(ctx, tx, uid, channel, copyRef, typ, parsed.Amount, acct, txnAt, receivedAt); err != nil {
+			// An account named by its digits must be the row's; one guessed
+			// from a name may be how this reporter sees another account's
+			// payment (POP's cashback "linked with POP UPI" lands in Kotak,
+			// Amazon Pay's bill mail is paid by the ICICI card).
+			byDigits := len(hintDigitRuns(hint)) > 0
+			if id, label, ok, err := copyFromOtherChannel(ctx, tx, uid, channel, copyRef, typ, parsed.Amount, acct, byDigits, txnAt, receivedAt); err != nil {
 				internalError(w, r, "match capture copy", err)
 				return
 			} else if ok {
@@ -721,11 +732,28 @@ func suggestSettle(ctx context.Context, tx *sql.Tx, uid, payee string) *captureS
 	return &out[0]
 }
 
+// appTitle is a notification's first line, lowercased with digits dropped
+// ("₹34.2 credited 💸" → "₹. credited 💸"), so one payment's repeats share it.
+func appTitle(text string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	line = strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, line)
+	line = strings.Join(strings.Fields(line), " ")
+	if r := []rune(line); len(r) > 60 {
+		line = string(r[:60])
+	}
+	return line
+}
+
 // copyFromOtherChannel finds the row this message is another channel's copy
-// of: same type and amount (and account, when known) within
-// captureCopyWindow, not yet reported by this channel, and not carrying a
-// different reference. The closest in time wins.
-func copyFromOtherChannel(ctx context.Context, tx *sql.Tx, uid, channel, ref, typ string, amount float64, acct *int64, at, received time.Time) (int64, string, bool, error) {
+// of: same type and amount within captureCopyWindow, not yet reported by this
+// channel, and not carrying a different reference. With strict, only a row on
+// acct; otherwise a row on acct comes first. Then the closest in time wins.
+func copyFromOtherChannel(ctx context.Context, tx *sql.Tx, uid, channel, ref, typ string, amount float64, acct *int64, strict bool, at, received time.Time) (int64, string, bool, error) {
 	types := []string{"expense", "lend", "transfer_out", "borrow_repayment"}
 	if typ == "income" {
 		types = []string{"income", "lend_repayment", "refund", "transfer_in", "borrow"}
@@ -740,11 +768,11 @@ func copyFromOtherChannel(ctx context.Context, tx *sql.Tx, uid, channel, ref, ty
 		       COALESCE((SELECT string_agg(DISTINCT c.ref, ',') FROM fin_captures c WHERE c.txn_id = t.id AND c.ref <> ''), '')
 		FROM fin_transactions t
 		WHERE t.user_id = $1 AND t.type = ANY($2) AND ABS(t.amount - $3) < 0.005
-		  AND ($4::bigint IS NULL OR t.account_id = $4)
+		  AND ($4::bigint IS NULL OR NOT $9 OR t.account_id = $4)
 		  AND (ABS(EXTRACT(EPOCH FROM (t.txn_at - $5))) <= $7
 		       OR EXISTS (SELECT 1 FROM fin_captures c WHERE c.txn_id = t.id AND ABS(EXTRACT(EPOCH FROM (c.received_at - $8))) <= $7))
-		ORDER BY ABS(EXTRACT(EPOCH FROM (t.txn_at - $5)))`,
-		uid, types, amount, acctArg, at, channel, captureCopyWindow.Seconds(), received)
+		ORDER BY t.account_id IS NOT DISTINCT FROM $4::bigint DESC, ABS(EXTRACT(EPOCH FROM (t.txn_at - $5)))`,
+		uid, types, amount, acctArg, at, channel, captureCopyWindow.Seconds(), received, strict)
 	if err != nil {
 		return 0, "", false, err
 	}
