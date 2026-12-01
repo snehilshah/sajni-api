@@ -28,26 +28,6 @@ func lendErr(format string, args ...any) error {
 
 const borrowerMatch = "LOWER(BTRIM(borrower)) = LOWER(BTRIM($2))"
 
-// CardCycleDue is the due date of the card statement that will carry a charge
-// made on `at`: the next statement day on/after the charge, then its due day.
-// Days clamp to 28 (same rule as statement due-date derivation).
-func CardCycleDue(at time.Time, statementDay, dueDay int) time.Time {
-	sd := min(max(statementDay, 1), 28)
-	stmt := time.Date(at.Year(), at.Month(), sd, 0, 0, 0, 0, time.UTC)
-	if at.Day() > sd {
-		stmt = stmt.AddDate(0, 1, 0)
-	}
-	dd := dueDay
-	if dd <= 0 {
-		dd = sd + 15
-	}
-	due := time.Date(stmt.Year(), stmt.Month(), 1, 0, 0, 0, 0, time.UTC)
-	if dd <= sd {
-		due = due.AddDate(0, 1, 0)
-	}
-	return due.AddDate(0, 0, min(dd, 28)-1)
-}
-
 // MarkPaidFor converts expenses into lends to borrower. dueDate nil = derive
 // from the card cycle (cards only); "" = no due date. share > 0 (one
 // transaction only) splits the bill: borrower owes share, the rest stays the

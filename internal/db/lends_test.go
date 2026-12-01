@@ -14,7 +14,8 @@ import (
 func TestCardCycleDue(t *testing.T) {
 	cases := []struct{ at, want string }{
 		{"2026-08-05", "2026-09-20"}, // paid after the 1 Aug statement → Sep statement
-		{"2026-08-01", "2026-08-20"}, // on statement day → that statement
+		{"2026-08-01", "2026-09-20"}, // on statement day → the next bill (the bank bills it a month later)
+		{"2026-07-31", "2026-08-20"},
 		{"2026-12-15", "2027-01-20"},
 	}
 	for _, c := range cases {

@@ -1179,6 +1179,17 @@ func (s *Service) buildTools() []Tool {
 			},
 		},
 		{
+			Name:        "list_card_bills",
+			Description: "Credit card bills, worked out from each card's own transactions (nothing to set up). Per card: owed (what it owes now), open (the running cycle: its bill so far), and bills, latest first. A cycle runs from one statement day to the next (a charge on the statement day goes on the next bill); a bill is what the card owed when its cycle closed, with its due date, paid, left, paid_on and state (due | paid | late | none). Breakdown: spends (the user's own), for_others (shares paid for people, now lends), cashback, refunds, carried (unpaid from the last bill). Paying a bill is a transfer to the card (create_transaction type transfer with to_account_id), never spending. partial = the cycle began before the card was in Sajni. Use for 'what's my slice bill?' or 'is my card paid?'.",
+			Schema: obj(map[string]*genai.Schema{
+				"account_id": intg("One card only."),
+			}),
+			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
+				cards, err := db.ListCardBills(ctx, d, uid, argInt(args, "account_id", 0), time.Now(), userTZLoc(ctx, d, uid))
+				return map[string]any{"cards": cards}, nil, err
+			},
+		},
+		{
 			Name:        "create_biller",
 			Description: "Create a recurring item (shown as a Biller). kind='subscription' for a fixed amount (Netflix, Home Contrib ₹22,000) or 'bill' when it varies (electricity; amount is an optional estimate). income=true for money expected in (Salary). By default it waits: a payment that fits (same direction; its account, or with no account_id any account but the payment must mention a word of the item's name, e.g. 'MSEDCL Electricity'; the amount; a day in that cycle: after the previous due date up to this one, or late while this due date is nearer than the next) ticks it, and if nothing is recorded by 8 pm on the due day the user gets one nudge. auto_renew=true makes Sajni post it itself on the due date (needs account_id); only for payments that send no message.",
 			Mutating:    true,

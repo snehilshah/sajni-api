@@ -947,25 +947,20 @@ func (d *DB) ensureSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_fin_virtual_savings_user ON fin_virtual_savings(user_id);
 
-	-- previous_balance carries over the prior cycle; new_charges is this
-	-- cycle's spend; amount_due is the payable total (both may be negative
-	-- = credit).
-	CREATE TABLE IF NOT EXISTS fin_cc_statements (
-		id               BIGSERIAL   PRIMARY KEY,
-		user_id          UUID        NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		account_id       BIGINT      NOT NULL REFERENCES fin_accounts(id) ON DELETE CASCADE,
-		statement_date   DATE        NOT NULL,
-		due_date         DATE        NOT NULL,
-		amount_due       NUMERIC(14,2) NOT NULL DEFAULT 0,
-		previous_balance NUMERIC(14,2) NOT NULL DEFAULT 0,
-		new_charges      NUMERIC(14,2) NOT NULL DEFAULT 0,
-		cashback_earned  NUMERIC(14,2) NOT NULL DEFAULT 0,
-		paid             BOOLEAN     NOT NULL DEFAULT FALSE,
-		paid_at          TIMESTAMPTZ,
-		created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	-- Card bills are worked out from each card's rows (db.ListCardBills);
+	-- typed-in statements are gone. Drop this line once it has shipped.
+	DROP TABLE IF EXISTS fin_cc_statements;
+
+	-- One reminder per card bill and kind ('upcoming', 'missed'), so the
+	-- sweep tells about a bill once (ProcessCardBillCron).
+	CREATE TABLE IF NOT EXISTS fin_card_bill_alerts (
+		user_id    UUID        NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		account_id BIGINT      NOT NULL REFERENCES fin_accounts(id) ON DELETE CASCADE,
+		kind       TEXT        NOT NULL,
+		due_date   DATE        NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		PRIMARY KEY (account_id, kind, due_date)
 	);
-	CREATE INDEX IF NOT EXISTS idx_fin_cc_statements_user ON fin_cc_statements(user_id);
-	CREATE INDEX IF NOT EXISTS idx_fin_cc_statements_account ON fin_cc_statements(account_id);
 
 	CREATE TABLE IF NOT EXISTS fin_networth_snapshots (
 		id            BIGSERIAL PRIMARY KEY,

@@ -791,6 +791,11 @@ func ProcessBillerCron(ctx context.Context, deps Deps) (autoPosted int, upcoming
 			}
 		}
 	}
+	if n, err := processCardBills(ctx, deps); err != nil {
+		jobErrors = append(jobErrors, fmt.Errorf("card bills: %w", err))
+	} else {
+		upcomingNoticed += n
+	}
 	return autoPosted, upcomingNoticed, errors.Join(jobErrors...)
 }
 

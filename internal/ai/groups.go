@@ -30,7 +30,7 @@ var toolGroup = map[string]string{
 	"delete_transaction": "money", "finance_month": "money",
 	"list_finance_budgets": "money", "create_budget": "money", "list_slates": "money", "create_slate": "money",
 	"update_slate": "money", "move_transactions_to_slate": "money", "list_captures": "money",
-	"set_capture_tracking": "money", "list_billers": "money", "create_biller": "money", "pay_biller": "money",
+	"set_capture_tracking": "money", "list_billers": "money", "list_card_bills": "money", "create_biller": "money", "pay_biller": "money",
 	"unlink_biller_payment": "money", "dismiss_recurring_suggestion": "money",
 	"create_finance_account": "money", "update_finance_account": "money",
 	// people: lends and money owed, both ways

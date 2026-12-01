@@ -102,6 +102,7 @@ func TestRoutingGoldenPrompts(t *testing.T) {
 		{prompt: "when does my Netflix subscription renew?", need: []string{"list_billers"}},
 		{prompt: "did home contrib go this month? it's recurring", need: []string{"list_billers"}},
 		{prompt: "that recurring match was wrong, undo it", need: []string{"unlink_biller_payment"}},
+		{prompt: "how much is my slice card bill?", need: []string{"list_card_bills"}},
 		{prompt: "Rahul gave me 500", need: []string{"settle_lends"}},
 		{prompt: "I redeemed my PPF", need: []string{"list_investments"}},
 		{prompt: "save this article to read later", need: []string{"create_bookmark"}},
