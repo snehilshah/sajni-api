@@ -947,10 +947,6 @@ func (d *DB) ensureSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_fin_virtual_savings_user ON fin_virtual_savings(user_id);
 
-	-- Card bills are worked out from each card's rows (db.ListCardBills);
-	-- typed-in statements are gone. Drop this line once it has shipped.
-	DROP TABLE IF EXISTS fin_cc_statements;
-
 	-- One reminder per card bill and kind ('upcoming', 'missed'), so the
 	-- sweep tells about a bill once (ProcessCardBillCron).
 	CREATE TABLE IF NOT EXISTS fin_card_bill_alerts (
