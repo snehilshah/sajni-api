@@ -1025,8 +1025,6 @@ func (d *DB) ensureSchema() error {
 		UNIQUE(biller_id, due_date)
 	);
 	CREATE INDEX IF NOT EXISTS idx_fin_biller_payments_user ON fin_biller_payments(user_id);
-	ALTER TABLE fin_billers ADD COLUMN IF NOT EXISTS in_parts BOOLEAN NOT NULL DEFAULT FALSE;
-	ALTER TABLE fin_biller_payments ADD COLUMN IF NOT EXISTS done BOOLEAN NOT NULL DEFAULT TRUE;
 
 	CREATE TABLE IF NOT EXISTS fin_biller_alerts (
 		id          BIGSERIAL   PRIMARY KEY,
