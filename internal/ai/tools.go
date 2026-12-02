@@ -4554,7 +4554,7 @@ func financeMonthTool(ctx context.Context, d *db.DB, uid string, args map[string
 		return nil, nil, err
 	}
 	// The chart data and what standouts and places already say are left out.
-	rep.Cumulative, rep.Daily, rep.Days, rep.Largest, rep.Unusual = nil, nil, nil, nil, nil
+	rep.Cumulative, rep.Days = nil, nil
 	if len(rep.Places) > 10 {
 		rep.Places = rep.Places[:10]
 	}

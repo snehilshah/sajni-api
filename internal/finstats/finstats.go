@@ -103,11 +103,6 @@ type Place struct {
 	Color    string  `json:"color"`
 }
 
-type DaySpend struct {
-	Day   int     `json:"day"`
-	Spent float64 `json:"spent"`
-}
-
 type Category struct {
 	ID    *int64   `json:"id"`
 	Name  string   `json:"name"`
@@ -118,13 +113,6 @@ type Category struct {
 	Usual *float64 `json:"usual"` // Plain, to the same day
 	// Change is Plain spending to date minus Usual: what drives "why it's high".
 	Change *float64 `json:"change"`
-}
-
-type Merchant struct {
-	Name  string  `json:"name"`
-	Spent float64 `json:"spent"`
-	Count int     `json:"count"`
-	Avg   float64 `json:"avg"`
 }
 
 type Txn struct {
@@ -180,11 +168,7 @@ type Report struct {
 	Projected  *float64 `json:"projected"`  // month end, current month only
 
 	Cumulative []Point    `json:"cumulative"`
-	Daily      []DaySpend `json:"daily"`
 	Categories []Category `json:"categories"`
-	Merchants  []Merchant `json:"merchants"`
-	Largest    []Txn      `json:"largest"`
-	Unusual    []Txn      `json:"unusual"`
 	Trend      []Month    `json:"trend"`
 
 	// Recurring and Everyday split Spent (every slate).
@@ -431,8 +415,6 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 		return fmt.Sprint(*r.CategoryID)
 	}
 	trend := map[string]*Month{}
-	merchants := map[string]*Merchant{}
-	daily := make([]float64, rep.DaysInMonth+1)
 	days := make([]Day, rep.DaysInMonth+1)
 	var thisRows []Row
 	// Everyday Plain expenses before this month, for "big for you".
@@ -487,7 +469,6 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 			if !r.Plain {
 				rep.SlateSpent += s
 			}
-			daily[r.Day.Day()] += s
 			if rec {
 				rep.Recurring += s
 			} else {
@@ -514,17 +495,6 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 			}
 			if r.Plain && r.Day.Day() <= D {
 				ca.plainToD += s
-			}
-			if r.Type == "expense" {
-				mk := MerchantKey(r.Title)
-				m := merchants[mk]
-				if m == nil {
-					m = &Merchant{}
-					merchants[mk] = m
-				}
-				m.Name = strings.TrimSpace(r.Title) // latest spelling wins
-				m.Spent += r.Amount
-				m.Count++
 			}
 			continue
 		}
@@ -644,9 +614,6 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 		}
 		rep.Projected = ptr(proj)
 	}
-	for d := 1; d <= D; d++ {
-		rep.Daily = append(rep.Daily, DaySpend{Day: d, Spent: round(daily[d])})
-	}
 
 	// Categories, biggest first; "usual" only when there are earlier months.
 	for _, ca := range cats {
@@ -671,21 +638,6 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 		return rep.Categories[i].Name < rep.Categories[j].Name
 	})
 
-	for _, m := range merchants {
-		m.Spent = round(m.Spent)
-		m.Avg = round(m.Spent / float64(m.Count))
-		rep.Merchants = append(rep.Merchants, *m)
-	}
-	sort.Slice(rep.Merchants, func(i, j int) bool {
-		if rep.Merchants[i].Spent != rep.Merchants[j].Spent {
-			return rep.Merchants[i].Spent > rep.Merchants[j].Spent
-		}
-		return rep.Merchants[i].Name < rep.Merchants[j].Name
-	})
-	if len(rep.Merchants) > 8 {
-		rep.Merchants = rep.Merchants[:8]
-	}
-
 	toTxn := func(r Row) Txn {
 		t := Txn{ID: r.ID, Title: r.Title, Amount: round(r.Amount), Date: r.Day.Format("2006-01-02"), Category: r.Category, Color: r.Color, Recurring: r.Recurring != nil}
 		if !r.Plain {
@@ -693,65 +645,6 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 		}
 		return t
 	}
-	spends := make([]Row, 0, len(thisRows))
-	for _, r := range thisRows {
-		if r.Type == "expense" || r.Type == "writeoff" {
-			spends = append(spends, r)
-		}
-	}
-	sort.SliceStable(spends, func(i, j int) bool { return spends[i].Amount > spends[j].Amount })
-	for _, r := range spends[:min(5, len(spends))] {
-		rep.Largest = append(rep.Largest, toTxn(r))
-	}
-
-	// Unusual: a Plain expense well above its category's typical size, or a
-	// big spend somewhere new. Floors keep small change out of it.
-	newFloor := math.Max(1000, 0.05*usualFull)
-	seenThisMonth := map[string]bool{}
-	for _, r := range spends {
-		if r.Type != "expense" || !r.Plain {
-			continue
-		}
-		mk := MerchantKey(r.Title)
-		reason := ""
-		if h := sizes[catKey(r)]; len(h) >= 4 {
-			med := median(h)
-			if med > 0 && r.Amount >= 2.5*med && r.Amount-med >= 300 {
-				reason = fmt.Sprintf("%.1f× your usual %s spend (₹%s)", r.Amount/med, r.Category, money(med))
-			}
-		}
-		// Without enough history for the category, a single spend that is a
-		// big slice of the month, and bigger than anything like it before,
-		// still stands out (a yearly domain renewal, an appliance).
-		if h := sizes[catKey(r)]; reason == "" && len(h) < 4 && r.Amount >= 1000 && rep.Spent > 0 && r.Amount >= 0.15*rep.Spent {
-			similar := false
-			for _, x := range h {
-				similar = similar || x >= 0.5*r.Amount
-			}
-			if !similar {
-				reason = fmt.Sprintf("Big one-off: %.0f%% of this month's spending", r.Amount/rep.Spent*100)
-			}
-		}
-		// "New" needs three full months of history before this one: with
-		// less, most things are new.
-		if reason == "" && !first.IsZero() && full(month.AddDate(0, -baseMonths, 0), first) &&
-			!seenBefore[mk] && !seenThisMonth[mk] && r.Amount >= newFloor {
-			reason = "New: nothing like it since you started"
-			if !full(month.AddDate(0, -(trendMonths-1), 0), first) {
-				reason = "New: nothing like it in the last year"
-			}
-		}
-		seenThisMonth[mk] = true
-		if reason != "" {
-			t := toTxn(r)
-			t.Reason = reason
-			rep.Unusual = append(rep.Unusual, t)
-		}
-	}
-	if len(rep.Unusual) > 5 {
-		rep.Unusual = rep.Unusual[:5]
-	}
-
 	rep.BigLine, rep.Standouts = standouts(thisRows, bigHist, sizes, seenBefore, recPrev, catKey, toTxn, len(rows) > len(thisRows))
 	rep.Places = places(thisRows)
 
@@ -776,18 +669,6 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 
 	if rep.Categories == nil {
 		rep.Categories = []Category{}
-	}
-	if rep.Merchants == nil {
-		rep.Merchants = []Merchant{}
-	}
-	if rep.Largest == nil {
-		rep.Largest = []Txn{}
-	}
-	if rep.Unusual == nil {
-		rep.Unusual = []Txn{}
-	}
-	if rep.Daily == nil {
-		rep.Daily = []DaySpend{}
 	}
 	if rep.RecurringItems == nil {
 		rep.RecurringItems = []RecurringCycle{}

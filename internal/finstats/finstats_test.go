@@ -3,7 +3,6 @@ package finstats
 import (
 	"fmt"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 )
@@ -90,24 +89,14 @@ func TestCompute(t *testing.T) {
 	}
 
 	// Titles group case- and space-insensitively.
-	var cafe *Merchant
-	for i := range r.Merchants {
-		if MerchantKey(r.Merchants[i].Name) == "cafe x" {
-			cafe = &r.Merchants[i]
+	var cafe *Place
+	for i := range r.Places {
+		if MerchantKey(r.Places[i].Name) == "cafe x" {
+			cafe = &r.Places[i]
 		}
 	}
 	if cafe == nil || cafe.Count != 2 || cafe.Spent != 1000 {
-		t.Fatalf("merchants: %+v", r.Merchants)
-	}
-
-	if len(r.Largest) != 5 || r.Largest[0].Title != "Rent" || r.Largest[1].Slate != "Goa" {
-		t.Fatalf("largest: %+v", r.Largest)
-	}
-	// The dinner is 8× a usual lunch; the headphones are new; the trip is a
-	// slate, so it's never "unusual".
-	if len(r.Unusual) != 2 || r.Unusual[0].Title != "Fancy dinner" || !strings.Contains(r.Unusual[0].Reason, "8.0×") ||
-		r.Unusual[1].Title != "Headphones" || !strings.HasPrefix(r.Unusual[1].Reason, "New") {
-		t.Fatalf("unusual: %+v", r.Unusual)
+		t.Fatalf("places: %+v", r.Places)
 	}
 
 	if len(r.Trend) != 4 || r.Trend[0].Month != "2026-07" || r.Trend[0].Spent != 12000 || r.Trend[3].Spent != 25300 {
@@ -120,7 +109,7 @@ func TestCompute(t *testing.T) {
 	if p.Current || p.Day != 30 || p.Projected != nil || p.BaseMonths != 2 || p.Spent != 12000 {
 		t.Fatalf("past month: %+v", p)
 	}
-	// A first month: no usual, but a big one-off still stands out.
+	// A first month: nothing usual to compare to.
 	oct := []Row{
 		row("2026-10-02", "expense", 3669, "Cloudflare Domain", nil, true),
 		row("2026-10-03", "expense", 400, "Lunch", &food, true),
@@ -128,8 +117,7 @@ func TestCompute(t *testing.T) {
 		row("2026-10-05", "expense", 500, "Lunch", &food, true),
 	}
 	f := Compute(oct, month, now, day("2026-10-02"))
-	if f.BaseMonths != 0 || f.Usual != nil || len(f.Trend) != 1 || len(f.Unusual) != 2 ||
-		f.Unusual[0].Title != "Rent" || !strings.HasPrefix(f.Unusual[0].Reason, "Big one-off: 66%") {
+	if f.BaseMonths != 0 || f.Usual != nil || len(f.Trend) != 1 {
 		t.Fatalf("first month: %+v", f)
 	}
 	if _, err := ParseMonth("2026-11", now); err == nil {
@@ -167,10 +155,6 @@ func TestFirstMonthsAndWholeMonths(t *testing.T) {
 		if c.Name == "Home Contrib" && (*c.Usual != 22000 || *c.Change != 0) {
 			t.Fatalf("home contrib: usual %v change %v", *c.Usual, *c.Change)
 		}
-	}
-	// One month of history: nothing is "new" yet.
-	if len(r.Unusual) != 0 {
-		t.Fatalf("unusual: %+v", r.Unusual)
 	}
 	// October's rest (the 31st) is still to come at this pace.
 	if r.Projected == nil || *r.Projected != 23700 {
