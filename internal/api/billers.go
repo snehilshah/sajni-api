@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +30,7 @@ func registerBillerRoutes(mux *http.ServeMux, deps Deps) {
 	mux.HandleFunc("PUT /api/finance/billers/{id}", updateBiller(deps))
 	mux.HandleFunc("DELETE /api/finance/billers/{id}", deleteBiller(deps))
 	mux.HandleFunc("POST /api/finance/billers/{id}/pay", payBiller(deps))
+	mux.HandleFunc("POST /api/finance/billers/{id}/done", markBillerDone(deps))
 	mux.HandleFunc("GET /api/finance/billers/{id}/payments", listBillerPayments(deps))
 	mux.HandleFunc("DELETE /api/finance/billers/{id}/payments/{pid}", unlinkBillerPayment(deps))
 	mux.HandleFunc("GET /api/finance/billers/suggestions", listRecurringSuggestions(deps))
@@ -58,6 +61,10 @@ type billerResp struct {
 	Income        bool    `json:"income"`
 	// BillDay: a varying bill's day of the month its bill comes (null = none).
 	BillDay *int `json:"bill_day"`
+	// InParts: paid in parts; SoFar is the open bill's parts so far (null =
+	// nothing paid on it yet).
+	InParts bool     `json:"in_parts"`
+	SoFar   *float64 `json:"so_far"`
 	// State (db.RecurringState): "upcoming" (nothing owed yet; StateDate =
 	// the due date), "awaiting_bill" (StateDate = when the bill comes),
 	// "due" (the bill has come; StateDate = the due date), "paid" (StateDate
@@ -84,10 +91,11 @@ func listBillers(deps Deps) http.HandlerFunc {
 		q := `SELECT b.id, b.name, b.kind, b.amount, b.frequency, b.next_due_date::text,
 			b.account_id, a.name, b.category_id, c.name, c.color,
 			b.auto_renew, b.remind_task, b.alert_days, b.color, b.notes, b.archived, b.income, b.bill_day,
-			(SELECT MAX(paid_date)::text FROM fin_biller_payments p WHERE p.biller_id = b.id),
-			(SELECT amount FROM fin_biller_payments p WHERE p.biller_id = b.id ORDER BY paid_date DESC, id DESC LIMIT 1),
+			(SELECT MAX(paid_date)::text FROM fin_biller_payments p WHERE p.biller_id = b.id AND p.done),
+			(SELECT amount FROM fin_biller_payments p WHERE p.biller_id = b.id AND p.done ORDER BY paid_date DESC, id DESC LIMIT 1),
 			b.created_at::text,
-			COALESCE((SELECT MAX(due_date)::text FROM fin_biller_payments p WHERE p.biller_id = b.id), '')
+			COALESCE((SELECT MAX(due_date)::text FROM fin_biller_payments p WHERE p.biller_id = b.id AND p.done), ''),
+			b.in_parts, (SELECT amount FROM fin_biller_payments p WHERE p.biller_id = b.id AND NOT p.done AND p.due_date = b.next_due_date)
 			FROM fin_billers b
 			LEFT JOIN fin_accounts a ON a.id = b.account_id
 			LEFT JOIN fin_categories c ON c.id = b.category_id
@@ -111,7 +119,7 @@ func listBillers(deps Deps) http.HandlerFunc {
 			rows.Scan(&b.ID, &b.Name, &b.Kind, &b.Amount, &b.Frequency, &b.NextDueDate,
 				&b.AccountID, &b.AccountName, &b.CategoryID, &b.CategoryName, &b.CategoryColor,
 				&b.AutoRenew, &b.RemindTask, &b.AlertDays, &b.Color, &b.Notes, &b.Archived, &b.Income, &b.BillDay,
-				&b.LastPaidDate, &b.LastPaidAmount, &b.CreatedAt, &lastDue)
+				&b.LastPaidDate, &b.LastPaidAmount, &b.CreatedAt, &lastDue, &b.InParts, &b.SoFar)
 			next, _ := time.Parse("2006-01-02", b.NextDueDate)
 			lastPaid := ""
 			if b.LastPaidDate != nil {
@@ -147,6 +155,7 @@ func createBiller(deps Deps) http.HandlerFunc {
 			Notes       string  `json:"notes"`
 			Income      bool    `json:"income"`
 			BillDay     *int    `json:"bill_day"`
+			InParts     bool    `json:"in_parts"`
 		}
 		if err := readJSON(r, &body); err != nil {
 			errJSON(w, 400, "invalid json")
@@ -217,10 +226,10 @@ func createBiller(deps Deps) http.HandlerFunc {
 		var id int64
 		err = d.QueryRow(`INSERT INTO fin_billers
 			(user_id, name, kind, amount, frequency, next_due_date, anchor_day, account_id, category_id,
-			 auto_renew, remind_task, alert_days, color, notes, income, bill_day)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+			 auto_renew, remind_task, alert_days, color, notes, income, bill_day, in_parts)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id`,
 			uid, body.Name, body.Kind, body.Amount, body.Frequency, body.NextDueDate, due.Day(), body.AccountID, body.CategoryID,
-			body.AutoRenew, body.RemindTask, alertDays, body.Color, body.Notes, body.Income, billDay).Scan(&id)
+			body.AutoRenew, body.RemindTask, alertDays, body.Color, body.Notes, body.Income, billDay, body.InParts).Scan(&id)
 		if err != nil {
 			errJSON(w, 500, err.Error())
 			return
@@ -254,7 +263,8 @@ func updateBiller(deps Deps) http.HandlerFunc {
 			Archived    *bool    `json:"archived"`
 			Income      *bool    `json:"income"`
 			// 0 clears it.
-			BillDay *int `json:"bill_day"`
+			BillDay *int  `json:"bill_day"`
+			InParts *bool `json:"in_parts"`
 		}
 		if err := readJSON(r, &body); err != nil {
 			errJSON(w, 400, "invalid json")
@@ -368,11 +378,31 @@ func updateBiller(deps Deps) http.HandlerFunc {
 			}
 			add("bill_day", v)
 		}
+		if body.InParts != nil {
+			add("in_parts", *body.InParts)
+		}
 		args = append(args, id, uid)
 		q := "UPDATE fin_billers SET " + strings.Join(set, ", ") +
 			" WHERE id = $" + itoa(ph) + " AND user_id = $" + itoa(ph+1)
-		if _, err := d.Exec(q, args...); err != nil {
+		tx, err := d.BeginTx(r.Context(), nil)
+		if err != nil {
+			internalError(w, r, "begin update biller", err)
+			return
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(r.Context(), q, args...); err != nil {
 			errJSON(w, 500, err.Error())
+			return
+		}
+		// Paid in parts turned off: an open bill is done at what's in it.
+		if body.InParts != nil && !*body.InParts {
+			if err := db.CloseOpenRecurring(r.Context(), tx, uid, id); err != nil {
+				internalError(w, r, "close open bills", err)
+				return
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			internalError(w, r, "commit update biller", err)
 			return
 		}
 		writeJSON(w, 200, map[string]string{"status": "ok"})
@@ -409,7 +439,9 @@ func deleteBiller(deps Deps) http.HandlerFunc {
 // (`amount` overrides the stored one, a bill's actual) or, with
 // attach_txn_ids, links rows that already exist and posts nothing. due_date
 // is the cycle the client showed; a second tap on it reads already_paid
-// instead of paying next month too.
+// instead of paying next month too. On an item paid in parts the payment
+// joins that bill and leaves it open unless done is true (so_far = the
+// bill's parts now).
 func payBiller(deps Deps) http.HandlerFunc {
 	d := deps.DB
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -424,6 +456,7 @@ func payBiller(deps Deps) http.HandlerFunc {
 			DueDate      string   `json:"due_date"`
 			Amount       *float64 `json:"amount"`
 			AttachTxnIDs []int64  `json:"attach_txn_ids"`
+			Done         bool     `json:"done"`
 		}
 		readJSON(r, &body)
 		tx, err := d.BeginTx(r.Context(), nil)
@@ -433,7 +466,7 @@ func payBiller(deps Deps) http.HandlerFunc {
 		}
 		defer tx.Rollback()
 		paid, err := db.PayRecurring(r.Context(), tx, uid, id, db.RecurringPay{
-			DueDate: body.DueDate, PaidDate: body.PaidDate, Amount: body.Amount, AttachTxnIDs: body.AttachTxnIDs,
+			DueDate: body.DueDate, PaidDate: body.PaidDate, Amount: body.Amount, AttachTxnIDs: body.AttachTxnIDs, Done: body.Done,
 		})
 		if errors.Is(err, db.ErrRecurringNotFound) {
 			errJSON(w, 404, "recurring item not found")
@@ -452,12 +485,70 @@ func payBiller(deps Deps) http.HandlerFunc {
 			"txn_id":        paid.TxnID,
 			"already_paid":  paid.AlreadyPaid,
 			"next_due_date": paid.NextDue,
+			"in_parts":      paid.InParts,
+			"done":          paid.Done,
+			"so_far":        paid.SoFar,
 		})
 	}
 }
 
+// markBillerDone finishes a bill paid in parts at what's in it
+// (db.MarkRecurringDone; due_date "" = the open one) and moves the item on;
+// done=false reopens the latest bill (db.ReopenRecurring).
+func markBillerDone(deps Deps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid := userID(r.Context())
+		id, err := intParam(r, "id")
+		if err != nil {
+			errJSON(w, 400, "invalid id")
+			return
+		}
+		var body struct {
+			DueDate string `json:"due_date"`
+			Done    *bool  `json:"done"`
+		}
+		readJSON(r, &body)
+		tx, err := deps.DB.BeginTx(r.Context(), nil)
+		if err != nil {
+			internalError(w, r, "begin done", err)
+			return
+		}
+		defer tx.Rollback()
+		out := map[string]any{"status": "ok"}
+		if body.Done != nil && !*body.Done {
+			next, err := db.ReopenRecurring(r.Context(), tx, uid, id, body.DueDate)
+			if errors.Is(err, db.ErrRecurringNotFound) {
+				errJSON(w, 404, "recurring item not found")
+				return
+			}
+			if err != nil {
+				errJSON(w, 400, err.Error())
+				return
+			}
+			out["next_due_date"] = next
+		} else {
+			paid, err := db.MarkRecurringDone(r.Context(), tx, uid, id, body.DueDate)
+			if errors.Is(err, db.ErrRecurringNotFound) {
+				errJSON(w, 404, "recurring item not found")
+				return
+			}
+			if err != nil {
+				errJSON(w, 400, err.Error())
+				return
+			}
+			out["already_done"], out["next_due_date"], out["amount"], out["due_date"] = paid.AlreadyPaid, paid.NextDue, paid.SoFar, paid.Due
+		}
+		if err := tx.Commit(); err != nil {
+			internalError(w, r, "commit done", err)
+			return
+		}
+		writeJSON(w, 200, out)
+	}
+}
+
 // unlinkBillerPayment undoes one recorded cycle (db.UnlinkRecurringPayment):
-// the cycle is due again; its transactions stay.
+// the cycle is due again; its transactions stay. With ?txn_id= it takes only
+// that payment out of the bill (db.UnlinkRecurringPart).
 func unlinkBillerPayment(deps Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		uid := userID(r.Context())
@@ -473,7 +564,17 @@ func unlinkBillerPayment(deps Deps) http.HandlerFunc {
 			return
 		}
 		defer tx.Rollback()
-		next, err := db.UnlinkRecurringPayment(r.Context(), tx, uid, id, pid)
+		var next string
+		if q := queryParam(r, "txn_id"); q != "" {
+			txnID, perr := strconv.ParseInt(q, 10, 64)
+			if perr != nil {
+				errJSON(w, 400, "invalid txn_id")
+				return
+			}
+			next, err = db.UnlinkRecurringPart(r.Context(), tx, uid, id, pid, txnID)
+		} else {
+			next, err = db.UnlinkRecurringPayment(r.Context(), tx, uid, id, pid)
+		}
 		if errors.Is(err, db.ErrRecurringNotFound) {
 			errJSON(w, 404, "recurring item not found")
 			return
@@ -544,9 +645,10 @@ func listBillerPayments(deps Deps) http.HandlerFunc {
 			PaidDate string   `json:"paid_date"`
 			Amount   float64  `json:"amount"`
 			Auto     bool     `json:"auto"`
+			Done     bool     `json:"done"` // false: a bill paid in parts, still open
 			Txns     []payTxn `json:"txns"`
 		}
-		rows, err := d.Query(`SELECT id, due_date::text, paid_date::text, amount, auto
+		rows, err := d.Query(`SELECT id, due_date::text, paid_date::text, amount, auto, done
 			FROM fin_biller_payments WHERE biller_id = $1 AND user_id = $2
 			ORDER BY due_date DESC LIMIT 24`, id, uid)
 		if err != nil {
@@ -557,7 +659,7 @@ func listBillerPayments(deps Deps) http.HandlerFunc {
 		ids := []int64{}
 		for rows.Next() {
 			var p payment
-			rows.Scan(&p.ID, &p.DueDate, &p.PaidDate, &p.Amount, &p.Auto)
+			rows.Scan(&p.ID, &p.DueDate, &p.PaidDate, &p.Amount, &p.Auto, &p.Done)
 			p.Txns = []payTxn{}
 			out = append(out, p)
 			ids = append(ids, p.ID)
@@ -664,7 +766,8 @@ func ProcessBillerCron(ctx context.Context, deps Deps) (autoPosted int, upcoming
 		COALESCE(b.anchor_day, EXTRACT(DAY FROM b.next_due_date)::INTEGER),
 		b.account_id, b.auto_renew, b.remind_task, b.alert_days, b.income,
 		COALESCE(u.timezone,''), b.created_at, b.kind, COALESCE(b.bill_day, 0),
-		COALESCE((SELECT p.amount FROM fin_biller_payments p WHERE p.biller_id = b.id ORDER BY p.paid_date DESC, p.id DESC LIMIT 1), 0)
+		COALESCE((SELECT p.amount FROM fin_biller_payments p WHERE p.biller_id = b.id AND p.done ORDER BY p.paid_date DESC, p.id DESC LIMIT 1), 0),
+		b.in_parts
 		FROM fin_billers b
 		JOIN users u ON u.id = b.user_id
 		WHERE b.archived = FALSE AND u.deleted_at IS NULL`)
@@ -689,13 +792,14 @@ func ProcessBillerCron(ctx context.Context, deps Deps) (autoPosted int, upcoming
 		kind                string
 		billDay             int
 		lastAmount          float64
+		inParts             bool
 	}
 	var bills []bill
 	for rows.Next() {
 		var b bill
 		if err := rows.Scan(&b.id, &b.userID, &b.name, &b.amount, &b.freq, &b.dueDate, &b.anchorDay,
 			&b.accountID, &b.autoRenew, &b.remindTask, &b.alertDays, &b.income, &b.timezone, &b.created,
-			&b.kind, &b.billDay, &b.lastAmount); err != nil {
+			&b.kind, &b.billDay, &b.lastAmount, &b.inParts); err != nil {
 			return 0, 0, fmt.Errorf("scan biller cron row: %w", err)
 		}
 		bills = append(bills, b)
@@ -766,9 +870,13 @@ func ProcessBillerCron(ctx context.Context, deps Deps) (autoPosted int, upcoming
 		// next due date is nearer.
 		cycle, inCycle := db.RecurringCycleOn(due, b.freq, b.anchorDay, todayT)
 		if inCycle && ((todayT.Equal(cycle) && local.Hour() >= 20) || todayT.After(cycle)) {
+			// A bill paid in parts is paid once it's marked done; until then
+			// the nudge says what it holds so far.
 			var paid bool
-			d.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM fin_biller_payments WHERE biller_id = $1 AND due_date = $2)`,
-				b.id, cycle.Format("2006-01-02")).Scan(&paid)
+			var soFar float64
+			d.QueryRowContext(ctx, `SELECT COALESCE(BOOL_OR(done), FALSE), COALESCE(SUM(amount) FILTER (WHERE NOT done), 0)
+				FROM fin_biller_payments WHERE biller_id = $1 AND due_date = $2`,
+				b.id, cycle.Format("2006-01-02")).Scan(&paid, &soFar)
 			if !paid {
 				res, err := d.ExecContext(ctx, `INSERT INTO fin_biller_alerts (user_id, biller_id, kind, due_date)
 					VALUES ($1,$2,'missed',$3) ON CONFLICT DO NOTHING`, b.userID, b.id, cycle.Format("2006-01-02"))
@@ -779,6 +887,9 @@ func ProcessBillerCron(ctx context.Context, deps Deps) (autoPosted int, upcoming
 				if n, _ := res.RowsAffected(); n == 1 {
 					n := recurringNudge(b.name, b.amount, b.income, cycle, todayT)
 					n.Data = recurringNudgeData(ctx, deps, b.id, b.userID)
+					if soFar > 0 {
+						n = partsNudge(b.name, b.amount, soFar, cycle, todayT, n.Data)
+					}
 					notifyPush(ctx, deps, b.userID, n)
 					upcomingNoticed++
 				}
@@ -904,6 +1015,32 @@ func recurringNudge(name string, amount float64, income bool, cycle, today time.
 		Route:    "/finance/billers",
 		DataOnly: true,
 	}
+}
+
+// partsNudge words the due-day nudge for a bill paid in parts that holds
+// payments but isn't marked done: "₹3,000 paid so far, about ₹3,600 to go",
+// with Mark done (data recurring_in_parts, recurring_due) and Add ₹3,600.
+func partsNudge(name string, estimate, soFar float64, cycle, today time.Time, data map[string]string) push.Notification {
+	title := name + " is due today"
+	if today.After(cycle) {
+		title = name + " was due " + cycle.Format("2 Jan")
+	}
+	rupees := func(v float64) string { return strings.TrimSuffix(formatINR(v), ".00") }
+	body := fmt.Sprintf("₹%s paid so far. Mark it done once it's all paid.", rupees(soFar))
+	left := estimate - soFar
+	if data != nil {
+		data["recurring_in_parts"] = "1"
+		data["recurring_due"] = cycle.Format("2006-01-02")
+		delete(data, "txn_amount")
+	}
+	if left >= 1 {
+		left = math.Round(left)
+		body = fmt.Sprintf("₹%s paid so far, about ₹%s to go", rupees(soFar), rupees(left))
+		if data != nil {
+			data["txn_amount"] = fmt.Sprintf("%.2f", left)
+		}
+	}
+	return push.Notification{Type: push.TypeBillDue, Title: title, Body: body, Route: "/finance/billers", DataOnly: true, Data: data}
 }
 
 // recurringNudgeData is what the nudge's action fills the sheet with.

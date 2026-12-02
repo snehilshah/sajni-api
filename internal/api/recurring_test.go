@@ -420,3 +420,136 @@ func TestRecurringStatesUnlinkAndSuggestions(t *testing.T) {
 		t.Fatalf("nudge data: %v", data)
 	}
 }
+
+// Electricity paid in parts, the owner's real bills: October's bill was an
+// advance (8 Oct ₹3,000) and the rest (3 Nov ₹3,930), November's one payment
+// (30 Nov ₹6,320). Payments add up on the open bill; only Mark done moves on.
+func TestRecurringPaidInParts(t *testing.T) {
+	dsn := dbtest.URL(t)
+	if dsn == "" {
+		t.Skip("SAJNI_TEST_DATABASE_URL not set")
+	}
+	d, err := db.New(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	uid := "01900000-0000-7000-8000-0000000000e6"
+	d.Exec(`DELETE FROM users WHERE id = $1`, uid)
+	d.Exec(`INSERT INTO users (id, email, name, timezone) VALUES ($1, 'recurring3@test', 'T', 'Asia/Kolkata')`, uid)
+	d.Exec(`INSERT INTO fin_slates (user_id, name, is_plain) VALUES ($1, 'Plain', TRUE)`, uid)
+	defer d.Exec(`DELETE FROM users WHERE id = $1`, uid)
+	var card, rupay int64
+	d.QueryRow(`INSERT INTO fin_accounts (user_id, name, type) VALUES ($1,'Amazon Pay CC','credit_card') RETURNING id`, uid).Scan(&card)
+	d.QueryRow(`INSERT INTO fin_accounts (user_id, name, type) VALUES ($1,'RuPay','credit_card') RETURNING id`, uid).Scan(&rupay)
+	deps := Deps{DB: d, AILimiter: newAILimiter()}
+	mux := http.NewServeMux()
+	registerFinanceRoutes(mux, deps)
+	registerBillerRoutes(mux, deps)
+	call := func(method, path string, body any) map[string]any {
+		t.Helper()
+		var buf bytes.Buffer
+		json.NewEncoder(&buf).Encode(body)
+		req := httptest.NewRequest(method, path, &buf)
+		req = req.WithContext(context.WithValue(req.Context(), auth.ContextKey{}, uid))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code >= 300 {
+			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	ist, _ := time.LoadLocation("Asia/Kolkata")
+	pay := func(acct int64, title string, amount float64, day string) map[string]any {
+		t.Helper()
+		when, _ := time.ParseInLocation("2006-01-02 15:04", day+" 12:00", ist)
+		return call("POST", "/api/finance/transactions?force=true", map[string]any{"account_id": acct, "type": "expense", "amount": amount, "description": title, "txn_at": when.Format(time.RFC3339)})
+	}
+	item := call("POST", "/api/finance/billers", map[string]any{"name": "MSEDCL Electricity", "kind": "bill", "amount": 6600, "next_due_date": "2026-11-16", "in_parts": true})
+	id := int64(item["id"].(float64))
+	base := fmt.Sprintf("/api/finance/billers/%d", id)
+	listed := func() billerResp {
+		t.Helper()
+		var out []billerResp
+		req := httptest.NewRequest("GET", "/api/finance/billers", nil)
+		req = req.WithContext(context.WithValue(req.Context(), auth.ContextKey{}, uid))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		json.Unmarshal(rec.Body.Bytes(), &out)
+		if len(out) != 1 {
+			t.Fatalf("items: %s", rec.Body.String())
+		}
+		return out[0]
+	}
+
+	// The advance, a month before the due date, opens the 16 Nov bill.
+	r := pay(rupay, "Electricity advance", 3000, "2026-10-08")
+	if r["recurring_due"] != "2026-11-16" || r["recurring_in_parts"] != true || r["recurring_so_far"] != 3000.0 {
+		t.Fatalf("advance: %v", r)
+	}
+	if b := listed(); !b.InParts || b.SoFar == nil || *b.SoFar != 3000 || b.NextDueDate != "2026-11-16" || b.LastPaidDate != nil {
+		t.Fatalf("open bill: %+v", b)
+	}
+	// The rest joins it, from another card; still open.
+	r = pay(card, "Electricity Bill", 3930, "2026-11-03")
+	if r["recurring_due"] != "2026-11-16" || r["recurring_so_far"] != 6930.0 {
+		t.Fatalf("rest: %v", r)
+	}
+	r = call("POST", base+"/done", map[string]any{"due_date": "2026-11-16"})
+	if r["amount"] != 6930.0 || r["next_due_date"] != "2026-12-16" || r["already_done"] != false {
+		t.Fatalf("done: %v", r)
+	}
+	if r = call("POST", base+"/done", map[string]any{"due_date": "2026-11-16"}); r["already_done"] != true {
+		t.Fatalf("done twice: %v", r)
+	}
+	if b := listed(); b.SoFar != nil || b.LastPaidAmount == nil || *b.LastPaidAmount != 6930 || *b.LastPaidDate != "2026-11-03" {
+		t.Fatalf("after done: %+v", b)
+	}
+	// A payment from before the last bill was paid doesn't join the next one.
+	if r = pay(card, "Electricity", 500, "2026-11-01"); r["recurring"] != nil {
+		t.Fatalf("old payment matched: %v", r)
+	}
+	// November's bill in one go; then a stray part taken back out.
+	if r = pay(card, "MSEDCL Electricity", 6320, "2026-11-30"); r["recurring_due"] != "2026-12-16" || r["recurring_so_far"] != 6320.0 {
+		t.Fatalf("one go: %v", r)
+	}
+	stray := pay(card, "Electricity", 100, "2026-12-01")
+	if stray["recurring_so_far"] != 6420.0 {
+		t.Fatalf("stray: %v", stray)
+	}
+	var pays []struct {
+		ID   int64
+		Done bool
+		Txns []struct{ ID int64 }
+	}
+	req := httptest.NewRequest("GET", base+"/payments", nil)
+	req = req.WithContext(context.WithValue(req.Context(), auth.ContextKey{}, uid))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	json.Unmarshal(rec.Body.Bytes(), &pays)
+	if len(pays) != 2 || pays[0].Done || !pays[1].Done || len(pays[0].Txns) != 2 || len(pays[1].Txns) != 2 {
+		t.Fatalf("payments: %s", rec.Body.String())
+	}
+	call("DELETE", fmt.Sprintf("%s/payments/%d?txn_id=%d", base, pays[0].ID, int64(stray["id"].(float64))), nil)
+	if b := listed(); *b.SoFar != 6320 {
+		t.Fatalf("after taking a part out: %+v", b)
+	}
+	// Done, reopened (back to the 16 Dec bill), then Paid in parts off
+	// closes it again.
+	call("POST", base+"/done", map[string]any{})
+	if r = call("POST", base+"/done", map[string]any{"due_date": "2026-12-16", "done": false}); r["next_due_date"] != "2026-12-16" {
+		t.Fatalf("reopen: %v", r)
+	}
+	call("PUT", base, map[string]any{"in_parts": false})
+	if b := listed(); b.InParts || b.SoFar != nil || b.NextDueDate != "2027-01-16" || *b.LastPaidAmount != 6320 {
+		t.Fatalf("in parts off: %+v", b)
+	}
+
+	// The due-day nudge says what's paid and what's left.
+	n := partsNudge("MSEDCL Electricity", 6600, 3000, time.Date(2027, 1, 16, 0, 0, 0, 0, time.UTC), time.Date(2027, 1, 16, 0, 0, 0, 0, time.UTC), map[string]string{"txn_amount": "6600.00"})
+	if n.Title != "MSEDCL Electricity is due today" || n.Body != "₹3,000 paid so far, about ₹3,600 to go" || n.Data["txn_amount"] != "3600.00" || n.Data["recurring_in_parts"] != "1" {
+		t.Fatalf("nudge: %+v", n)
+	}
+}

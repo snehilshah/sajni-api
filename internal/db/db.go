@@ -993,6 +993,7 @@ func (d *DB) ensureSchema() error {
 		archived        BOOLEAN     NOT NULL DEFAULT FALSE,
 		income          BOOLEAN     NOT NULL DEFAULT FALSE,  -- money expected in (Salary), not a payment out
 		bill_day        INTEGER,  -- a varying bill's day of the month its bill comes (null = none): Due from then (db.RecurringBillDate)
+		in_parts        BOOLEAN     NOT NULL DEFAULT FALSE,  -- paid in parts: payments add up on the open bill until it's marked done (db.PayRecurring)
 		last_run_at     TIMESTAMPTZ,
 		created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -1019,10 +1020,13 @@ func (d *DB) ensureSchema() error {
 		paid_date   DATE        NOT NULL,
 		amount      NUMERIC(14,2) NOT NULL DEFAULT 0,
 		auto        BOOLEAN     NOT NULL DEFAULT FALSE,
+		done        BOOLEAN     NOT NULL DEFAULT TRUE,  -- false: a bill paid in parts, still open (amount = its parts so far)
 		created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		UNIQUE(biller_id, due_date)
 	);
 	CREATE INDEX IF NOT EXISTS idx_fin_biller_payments_user ON fin_biller_payments(user_id);
+	ALTER TABLE fin_billers ADD COLUMN IF NOT EXISTS in_parts BOOLEAN NOT NULL DEFAULT FALSE;
+	ALTER TABLE fin_biller_payments ADD COLUMN IF NOT EXISTS done BOOLEAN NOT NULL DEFAULT TRUE;
 
 	CREATE TABLE IF NOT EXISTS fin_biller_alerts (
 		id          BIGSERIAL   PRIMARY KEY,

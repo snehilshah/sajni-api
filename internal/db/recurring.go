@@ -19,6 +19,12 @@ import (
 // = a fixed amount, 'bill' = it varies (the amount is an estimate); income
 // marks money expected in (Salary). The API, its cron and the AI tools all
 // pay through PayRecurring.
+//
+// Paid in parts (in_parts, electricity: sometimes an advance, then the
+// rest): a payment doesn't finish the cycle. Every one that fits joins the
+// oldest bill not marked done (the cycle at next_due_date, done = false,
+// amount = its parts so far), and the bill moves on only when the owner
+// marks it done (MarkRecurringDone).
 
 // RecurringFrequencies are the repeat choices, in the order clients list them.
 var RecurringFrequencies = []string{"weekly", "fortnightly", "monthly", "bimonthly", "quarterly", "yearly"}
@@ -134,6 +140,7 @@ type RecurringPay struct {
 	Amount       *float64 // overrides the item's amount (a bill's actual)
 	AttachTxnIDs []int64  // link these rows instead of posting one
 	Auto         bool     // posted by the cron (auto_renew)
+	Done         bool     // paid in parts: this payment finishes the bill
 }
 
 // RecurringPaid is what PayRecurring did.
@@ -142,7 +149,14 @@ type RecurringPaid struct {
 	TxnID       int64 // the posted row (0 when attaching or already paid)
 	AlreadyPaid bool
 	NextDue     string
+	Due         string  // the cycle recorded
+	InParts     bool    // the item is paid in parts
+	SoFar       float64 // the cycle's amount now (its parts so far)
+	Done        bool    // the cycle is done (always, unless paid in parts)
 }
+
+// ErrNothingPaid: a bill paid in parts can't be marked done empty.
+var ErrNothingPaid = errors.New("Nothing is paid on this bill yet: add a payment first.")
 
 // ErrRecurringNotFound: no such item for this user.
 var ErrRecurringNotFound = errors.New("recurring item not found")
@@ -157,14 +171,14 @@ func PayRecurring(ctx context.Context, tx *sql.Tx, uid string, id int64, p Recur
 	var amount float64
 	var freq, next, tz string
 	var anchor int
-	var income bool
+	var income, inParts bool
 	var account, category sql.NullInt64
 	err := tx.QueryRowContext(ctx, `SELECT b.name, b.amount, b.frequency, b.next_due_date::text,
 			COALESCE(b.anchor_day, EXTRACT(DAY FROM b.next_due_date)::INTEGER), b.income, b.account_id, b.category_id,
-			COALESCE(NULLIF(u.timezone,''),'Asia/Kolkata')
+			COALESCE(NULLIF(u.timezone,''),'Asia/Kolkata'), b.in_parts
 		FROM fin_billers b JOIN users u ON u.id = b.user_id
 		WHERE b.id = $1 AND b.user_id = $2 FOR UPDATE OF b`, id, uid).
-		Scan(&out.Name, &amount, &freq, &next, &anchor, &income, &account, &category, &tz)
+		Scan(&out.Name, &amount, &freq, &next, &anchor, &income, &account, &category, &tz, &inParts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, ErrRecurringNotFound
 	}
@@ -202,11 +216,23 @@ func PayRecurring(ctx context.Context, tx *sql.Tx, uid string, id int64, p Recur
 		return out, fmt.Errorf("invalid due date %q", due)
 	}
 	nextT, _ := time.Parse("2006-01-02", next)
+	// A cycle the cron posts by itself is whole even on an item paid in parts.
+	parts := inParts && !p.Auto
+	out.Due, out.InParts, out.Done = due, inParts, !parts || p.Done
 
 	var paymentID int64
-	err = tx.QueryRowContext(ctx, `INSERT INTO fin_biller_payments (user_id, biller_id, due_date, paid_date, amount, auto)
-		VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (biller_id, due_date) DO NOTHING RETURNING id`,
-		uid, id, due, p.PaidDate, amount, p.Auto).Scan(&paymentID)
+	err = tx.QueryRowContext(ctx, `INSERT INTO fin_biller_payments (user_id, biller_id, due_date, paid_date, amount, auto, done)
+		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (biller_id, due_date) DO NOTHING RETURNING id`,
+		uid, id, due, p.PaidDate, amount, p.Auto, out.Done).Scan(&paymentID)
+	if errors.Is(err, sql.ErrNoRows) && parts {
+		// The bill is open: this payment is one more part of it.
+		var done bool
+		err = tx.QueryRowContext(ctx, `SELECT id, done FROM fin_biller_payments WHERE biller_id = $1 AND due_date = $2 FOR UPDATE`,
+			id, due).Scan(&paymentID, &done)
+		if err == nil && done {
+			err = sql.ErrNoRows
+		}
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		out.AlreadyPaid, out.NextDue = true, next
 		return out, nil
@@ -225,7 +251,7 @@ func PayRecurring(ctx context.Context, tx *sql.Tx, uid string, id int64, p Recur
 		if n != len(p.AttachTxnIDs) {
 			return out, errors.New("one or more transactions not found")
 		}
-		if p.Amount == nil {
+		if p.Amount == nil && !parts {
 			if _, err := tx.ExecContext(ctx, `UPDATE fin_biller_payments SET amount = $1 WHERE id = $2`, sum, paymentID); err != nil {
 				return out, err
 			}
@@ -266,10 +292,20 @@ func PayRecurring(ctx context.Context, tx *sql.Tx, uid string, id int64, p Recur
 		}
 	}
 
+	out.SoFar = amount
+	if parts {
+		// The bill is its parts: their total, paid on the latest.
+		if out.SoFar, err = refreshRecurringParts(ctx, tx, paymentID, out.Done); err != nil {
+			return out, err
+		}
+	} else if len(p.AttachTxnIDs) > 0 && p.Amount == nil {
+		tx.QueryRowContext(ctx, `SELECT amount FROM fin_biller_payments WHERE id = $1`, paymentID).Scan(&out.SoFar)
+	}
+
 	// The current cycle (or a later one, skipping missed ones) moves the
-	// due date; an older cycle paid late leaves it.
+	// due date once it's done; an older cycle paid late leaves it.
 	out.NextDue = next
-	if !dueT.Before(nextT) {
+	if out.Done && !dueT.Before(nextT) {
 		out.NextDue = AdvanceDue(dueT, freq, anchor).Format("2006-01-02")
 		if _, err := tx.ExecContext(ctx, `UPDATE fin_billers SET next_due_date = $1, updated_at = NOW(), last_run_at = NOW() WHERE id = $2`,
 			out.NextDue, id); err != nil {
@@ -281,10 +317,12 @@ func PayRecurring(ctx context.Context, tx *sql.Tx, uid string, id int64, p Recur
 
 // RecurringMatch is the item a payment was attached to.
 type RecurringMatch struct {
-	ID    int64
-	Name  string
-	Due   string // the cycle it paid
-	Title string // the row's title afterwards
+	ID      int64
+	Name    string
+	Due     string  // the cycle it paid
+	Title   string  // the row's title afterwards
+	InParts bool    // a part of a bill paid in parts, still open
+	SoFar   float64 // that bill's parts so far
 }
 
 // MatchRecurring attaches a just-written expense or income to the recurring
@@ -296,8 +334,11 @@ type RecurringMatch struct {
 // day (RecurringCycleOn). The closest amount wins. A row capture just wrote
 // (captured) takes the item's name and category; a typed row in Unknown
 // takes only its category. A cycle Sajni posted by itself gives way to the
-// real payment. texts are more words about the payment (the captured
-// message). Returns ok=false when nothing fits.
+// real payment. An item paid in parts takes any payment up to double its
+// estimate into its open bill (next_due_date) if the payment is from no more
+// than two cycles before it and not before its last finished bill was paid.
+// texts are more words about the payment (the captured message). Returns
+// ok=false when nothing fits.
 func MatchRecurring(ctx context.Context, tx *sql.Tx, uid string, txnID int64, captured bool, texts ...string) (RecurringMatch, bool, error) {
 	var m RecurringMatch
 	var typ, day, desc, note string
@@ -327,10 +368,11 @@ func MatchRecurring(ctx context.Context, tx *sql.Tx, uid string, txnID int64, ca
 
 	texts = append(texts, desc, note)
 	rows, err := tx.QueryContext(ctx, `SELECT id, name, kind, amount, frequency, next_due_date::text,
-			COALESCE(anchor_day, EXTRACT(DAY FROM next_due_date)::INTEGER), auto_renew, account_id IS NULL
+			COALESCE(anchor_day, EXTRACT(DAY FROM next_due_date)::INTEGER), auto_renew, account_id IS NULL, in_parts
 		FROM fin_billers
 		WHERE user_id = $1 AND NOT archived AND income = $2 AND ($3::bigint IS NULL OR account_id IS NULL OR account_id = $3)
-		  AND (CASE WHEN kind = 'subscription' THEN ABS(amount - $4) <= GREATEST(1, 0.02 * amount)
+		  AND (CASE WHEN in_parts THEN amount <= 0 OR $4 <= 2 * amount
+		            WHEN kind = 'subscription' THEN ABS(amount - $4) <= GREATEST(1, 0.02 * amount)
 		            ELSE amount <= 0 OR $4 BETWEEN 0.5 * amount AND 2 * amount END)
 		ORDER BY ABS(amount - $4), id`, uid, typ == "income", nullInt(account), amount)
 	if err != nil {
@@ -343,12 +385,13 @@ func MatchRecurring(ctx context.Context, tx *sql.Tx, uid string, txnID int64, ca
 		next             time.Time
 		anchor           int
 		auto, anyAccount bool
+		inParts          bool
 	}
 	var cands []cand
 	for rows.Next() {
 		var c cand
 		var next string
-		if err := rows.Scan(&c.id, &c.name, &c.kind, &c.amount, &c.freq, &next, &c.anchor, &c.auto, &c.anyAccount); err != nil {
+		if err := rows.Scan(&c.id, &c.name, &c.kind, &c.amount, &c.freq, &next, &c.anchor, &c.auto, &c.anyAccount, &c.inParts); err != nil {
 			rows.Close()
 			return m, false, err
 		}
@@ -363,6 +406,27 @@ func MatchRecurring(ctx context.Context, tx *sql.Tx, uid string, txnID int64, ca
 	for _, c := range cands {
 		if c.anyAccount && !MentionsRecurringName(c.name, texts...) {
 			continue
+		}
+		if c.inParts {
+			var lastDone sql.NullString
+			if err := tx.QueryRowContext(ctx, `SELECT MAX(paid_date)::text FROM fin_biller_payments WHERE biller_id = $1 AND done`, c.id).Scan(&lastDone); err != nil {
+				return m, false, err
+			}
+			if !dayT.After(RetreatDue(RetreatDue(c.next, c.freq, c.anchor), c.freq, c.anchor)) || (lastDone.Valid && day < lastDone.String) {
+				continue
+			}
+			paid, err := PayRecurring(ctx, tx, uid, c.id, RecurringPay{DueDate: c.next.Format("2006-01-02"), PaidDate: day, AttachTxnIDs: []int64{txnID}})
+			if err != nil {
+				return m, false, err
+			}
+			if paid.AlreadyPaid {
+				continue
+			}
+			m = RecurringMatch{ID: c.id, Name: c.name, Due: paid.Due, InParts: true, SoFar: paid.SoFar}
+			if err := nameRecurringRow(ctx, tx, uid, c.id, txnID, captured, unknown, &m); err != nil {
+				return m, false, err
+			}
+			return m, true, nil
 		}
 		// A cycle Sajni posted by itself that this day pays gives way to the
 		// real payment: its row goes, this one takes its place.
@@ -395,24 +459,195 @@ func MatchRecurring(ctx context.Context, tx *sql.Tx, uid string, txnID int64, ca
 			}
 			m = RecurringMatch{ID: c.id, Name: c.name, Due: cycle.Format("2006-01-02")}
 		}
-		// The item names the row when capture chose its title; a row in
-		// Unknown takes the item's category.
-		if captured {
-			if _, err := tx.ExecContext(ctx, `UPDATE fin_transactions t SET description = b.name,
-					category_id = COALESCE(b.category_id, t.category_id)
-				FROM fin_billers b WHERE b.id = $1 AND t.id = $2 AND t.user_id = $3`, c.id, txnID, uid); err != nil {
-				return m, false, err
-			}
-		} else if unknown {
-			if _, err := tx.ExecContext(ctx, `UPDATE fin_transactions t SET category_id = b.category_id
-				FROM fin_billers b WHERE b.id = $1 AND b.category_id IS NOT NULL AND t.id = $2 AND t.user_id = $3`, c.id, txnID, uid); err != nil {
-				return m, false, err
-			}
+		if err := nameRecurringRow(ctx, tx, uid, c.id, txnID, captured, unknown, &m); err != nil {
+			return m, false, err
 		}
-		tx.QueryRowContext(ctx, `SELECT description FROM fin_transactions WHERE id = $1`, txnID).Scan(&m.Title)
 		return m, true, nil
 	}
 	return m, false, nil
+}
+
+// nameRecurringRow: the item names the row when capture chose its title; a
+// row in Unknown takes the item's category. m.Title gets the row's title.
+func nameRecurringRow(ctx context.Context, tx *sql.Tx, uid string, itemID, txnID int64, captured, unknown bool, m *RecurringMatch) error {
+	if captured {
+		if _, err := tx.ExecContext(ctx, `UPDATE fin_transactions t SET description = b.name,
+				category_id = COALESCE(b.category_id, t.category_id)
+			FROM fin_billers b WHERE b.id = $1 AND t.id = $2 AND t.user_id = $3`, itemID, txnID, uid); err != nil {
+			return err
+		}
+	} else if unknown {
+		if _, err := tx.ExecContext(ctx, `UPDATE fin_transactions t SET category_id = b.category_id
+			FROM fin_billers b WHERE b.id = $1 AND b.category_id IS NOT NULL AND t.id = $2 AND t.user_id = $3`, itemID, txnID, uid); err != nil {
+			return err
+		}
+	}
+	tx.QueryRowContext(ctx, `SELECT description FROM fin_transactions WHERE id = $1`, txnID).Scan(&m.Title)
+	return nil
+}
+
+// refreshRecurringParts sets a bill paid in parts to its parts: their total,
+// paid on the latest one's day (the user's calendar); done finishes it.
+// Returns the total.
+func refreshRecurringParts(ctx context.Context, tx *sql.Tx, paymentID int64, done bool) (float64, error) {
+	var total float64
+	err := tx.QueryRowContext(ctx, `UPDATE fin_biller_payments p SET amount = s.total,
+			paid_date = COALESCE(s.last, p.paid_date), done = p.done OR $2
+		FROM (SELECT COALESCE(SUM(t.amount), 0) AS total,
+				MAX((t.txn_at AT TIME ZONE COALESCE(NULLIF(u.timezone,''),'Asia/Kolkata'))::date) AS last
+			FROM fin_biller_payment_txns l JOIN fin_transactions t ON t.id = l.txn_id JOIN users u ON u.id = t.user_id
+			WHERE l.payment_id = $1) s
+		WHERE p.id = $1 RETURNING p.amount`, paymentID, done).Scan(&total)
+	return total, err
+}
+
+// MarkRecurringDone finishes a bill paid in parts at what's in it and moves
+// the item to its next cycle (due "" = the open one, next_due_date). A bill
+// already done reads AlreadyPaid; one with nothing in it is ErrNothingPaid.
+func MarkRecurringDone(ctx context.Context, tx *sql.Tx, uid string, id int64, due string) (RecurringPaid, error) {
+	var out RecurringPaid
+	var freq, next string
+	var anchor int
+	err := tx.QueryRowContext(ctx, `SELECT name, frequency, next_due_date::text, COALESCE(anchor_day, EXTRACT(DAY FROM next_due_date)::INTEGER), in_parts
+		FROM fin_billers WHERE id = $1 AND user_id = $2 FOR UPDATE`, id, uid).Scan(&out.Name, &freq, &next, &anchor, &out.InParts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, ErrRecurringNotFound
+	}
+	if err != nil {
+		return out, err
+	}
+	if due == "" {
+		due = next
+	}
+	dueT, err := time.Parse("2006-01-02", due)
+	if err != nil {
+		return out, fmt.Errorf("invalid due date %q", due)
+	}
+	out.Due, out.NextDue, out.Done = due, next, true
+	var paymentID int64
+	var done bool
+	err = tx.QueryRowContext(ctx, `SELECT id, done, amount FROM fin_biller_payments WHERE biller_id = $1 AND due_date = $2 FOR UPDATE`,
+		id, due).Scan(&paymentID, &done, &out.SoFar)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, ErrNothingPaid
+	}
+	if err != nil {
+		return out, err
+	}
+	if done {
+		out.AlreadyPaid = true
+		return out, nil
+	}
+	if out.SoFar, err = refreshRecurringParts(ctx, tx, paymentID, true); err != nil {
+		return out, err
+	}
+	nextT, _ := time.Parse("2006-01-02", next)
+	if !dueT.Before(nextT) {
+		out.NextDue = AdvanceDue(dueT, freq, anchor).Format("2006-01-02")
+		if _, err := tx.ExecContext(ctx, `UPDATE fin_billers SET next_due_date = $1, updated_at = NOW() WHERE id = $2`, out.NextDue, id); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+// ReopenRecurring undoes Mark done on an item paid in parts: its latest bill
+// is open again (and the item's due date goes back to it), so more parts
+// can join. Returns the item's next due date.
+func ReopenRecurring(ctx context.Context, tx *sql.Tx, uid string, id int64, due string) (string, error) {
+	var next string
+	var inParts bool
+	if err := tx.QueryRowContext(ctx, `SELECT next_due_date::text, in_parts FROM fin_billers WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+		id, uid).Scan(&next, &inParts); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrRecurringNotFound
+		}
+		return "", err
+	}
+	if !inParts {
+		return "", errors.New("Only a bill paid in parts can be reopened.")
+	}
+	var latest string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(due_date)::text, '') FROM fin_biller_payments WHERE biller_id = $1`, id).Scan(&latest); err != nil {
+		return "", err
+	}
+	if latest != due {
+		return "", errors.New("Only the latest bill can be reopened.")
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE fin_biller_payments SET done = FALSE WHERE biller_id = $1 AND due_date = $2`, id, due); err != nil {
+		return "", err
+	}
+	if due < next {
+		if _, err := tx.ExecContext(ctx, `UPDATE fin_billers SET next_due_date = $1, updated_at = NOW() WHERE id = $2`, due, id); err != nil {
+			return "", err
+		}
+		next = due
+	}
+	return next, nil
+}
+
+// CloseOpenRecurring marks every open bill of an item done (Paid in parts
+// turned off: from now on one payment is the whole bill).
+func CloseOpenRecurring(ctx context.Context, tx *sql.Tx, uid string, id int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT due_date::text FROM fin_biller_payments WHERE biller_id = $1 AND user_id = $2 AND NOT done ORDER BY due_date`, id, uid)
+	if err != nil {
+		return err
+	}
+	var dues []string
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			rows.Close()
+			return err
+		}
+		dues = append(dues, d)
+	}
+	rows.Close()
+	for _, d := range dues {
+		if _, err := MarkRecurringDone(ctx, tx, uid, id, d); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// UnlinkRecurringPart takes one payment out of a bill (a part attached by
+// mistake); the row stays. A bill left with nothing is undone altogether
+// (UnlinkRecurringPayment). Returns the item's next due date.
+func UnlinkRecurringPart(ctx context.Context, tx *sql.Tx, uid string, id, paymentID, txnID int64) (string, error) {
+	var next string
+	if err := tx.QueryRowContext(ctx, `SELECT next_due_date::text FROM fin_billers WHERE id = $1 AND user_id = $2 FOR UPDATE`, id, uid).Scan(&next); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrRecurringNotFound
+		}
+		return "", err
+	}
+	var done bool
+	if err := tx.QueryRowContext(ctx, `SELECT done FROM fin_biller_payments WHERE id = $1 AND biller_id = $2 AND user_id = $3 FOR UPDATE`,
+		paymentID, id, uid).Scan(&done); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", errors.New("that payment isn't on this item")
+		}
+		return "", err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM fin_biller_payment_txns WHERE payment_id = $1 AND txn_id = $2`, paymentID, txnID)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", errors.New("that transaction isn't part of this bill")
+	}
+	var left int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM fin_biller_payment_txns WHERE payment_id = $1`, paymentID).Scan(&left); err != nil {
+		return "", err
+	}
+	if left == 0 {
+		return UnlinkRecurringPayment(ctx, tx, uid, id, paymentID)
+	}
+	if _, err := refreshRecurringParts(ctx, tx, paymentID, done); err != nil {
+		return "", err
+	}
+	return next, nil
 }
 
 // autoCycleFor finds a cycle of the item that Sajni posted by itself

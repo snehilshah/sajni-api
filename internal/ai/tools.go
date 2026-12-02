@@ -1181,7 +1181,7 @@ func (s *Service) buildTools() []Tool {
 		},
 		{
 			Name:        "list_billers",
-			Description: "List the user's recurring items (shown as Billers): payments that repeat (Home Contrib, ChatGPT, electricity) and money expected in (income: true, e.g. Salary). kind 'subscription' = a fixed amount, 'bill' = it varies (amount is an estimate). Each has its next due date, account, frequency and whether Sajni posts it by itself (auto_renew); otherwise it waits for the payment, which ticks it when one that fits is recorded. state is 'upcoming' (nothing owed yet: a fixed item, income, or a bill with no bill_day), 'awaiting_bill' (a varying bill whose bill hasn't come; it comes on bill_date), 'due' (the bill has come), 'paid' (this cycle is done and its due date hasn't passed) or 'not_recorded' (its day passed with nothing recorded). suggestions lists things paid monthly that aren't items yet (offer to make one; never create without the user). Use for 'what's coming up?' or 'did Home Contrib go?'.",
+			Description: "List the user's recurring items (shown as Billers): payments that repeat (Home Contrib, ChatGPT, electricity) and money expected in (income: true, e.g. Salary). kind 'subscription' = a fixed amount, 'bill' = it varies (amount is an estimate). Each has its next due date, account, frequency and whether Sajni posts it by itself (auto_renew); otherwise it waits for the payment, which ticks it when one that fits is recorded. state is 'upcoming' (nothing owed yet: a fixed item, income, or a bill with no bill_day), 'awaiting_bill' (a varying bill whose bill hasn't come; it comes on bill_date), 'due' (the bill has come), 'paid' (this cycle is done and its due date hasn't passed) or 'not_recorded' (its day passed with nothing recorded). in_parts items (electricity: sometimes an advance, then the rest) gather every payment that fits into the open bill until the user marks it done (mark_biller_done); so_far is what the open bill holds. suggestions lists things paid monthly that aren't items yet (offer to make one; never create without the user). Use for 'what's coming up?' or 'did Home Contrib go?'.",
 			Schema: obj(map[string]*genai.Schema{
 				"include_archived": boolean("Include archived rows."),
 			}),
@@ -1216,6 +1216,7 @@ func (s *Service) buildTools() []Tool {
 				"auto_renew":    boolean("Sajni posts it itself on each due date. Off by default."),
 				"remind_task":   boolean("If true (and not auto_renew), a 'Pay {name}' task is made each cycle."),
 				"alert_days":    intg("Days before the due date to alert (default 3)."),
+				"in_parts":      boolean("Paid in parts (an advance, then the rest; or all at once): payments add up on the open bill, which is paid only once marked done (mark_biller_done)."),
 				"bill_day":      intg("For kind 'bill' paid out monthly or less often: the day of the month its bill comes (1–31; later than the due day = the month before). From then it reads due and the user is notified; omit if unknown."),
 				"notes":         str("Optional."),
 			}, "name"),
@@ -1225,7 +1226,7 @@ func (s *Service) buildTools() []Tool {
 		},
 		{
 			Name:        "pay_biller",
-			Description: "Mark one cycle of a recurring item paid and move its due date on. Default: posts a row on the item's account (an expense, or income for income items; pass amount for the actual). With attach_txn_ids it links rows already recorded instead and posts nothing; prefer that when the payment is already in transactions (a payment that fits usually ticks the item by itself). Pass due_date from list_billers so a repeat can't pay the next cycle too; already_paid=true means that cycle was recorded before.",
+			Description: "Mark one cycle of a recurring item paid and move its due date on. Default: posts a row on the item's account (an expense, or income for income items; pass amount for the actual). With attach_txn_ids it links rows already recorded instead and posts nothing; prefer that when the payment is already in transactions (a payment that fits usually ticks the item by itself). Pass due_date from list_billers so a repeat can't pay the next cycle too; already_paid=true means that cycle was recorded before. On an in_parts item the payment is one more part of that bill, which stays open (so_far = its total) unless done=true.",
 			Mutating:    true,
 			Schema: obj(map[string]*genai.Schema{
 				"biller_id":      intg("Required."),
@@ -1233,9 +1234,23 @@ func (s *Service) buildTools() []Tool {
 				"amount":         num("Override the item's amount for this cycle (the actual, when it varies)."),
 				"paid_date":      str("ISO date. Defaults to the user's today."),
 				"attach_txn_ids": arrayOf(intg(""), "Existing transaction ids to link as this cycle's payment (nothing is posted)."),
+				"done":           boolean("in_parts items only: this payment finishes the bill."),
 			}, "biller_id"),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return payBillerTool(ctx, d, uid, args)
+			},
+		},
+		{
+			Name:        "mark_biller_done",
+			Description: "Mark the open bill of a recurring item paid in parts (in_parts, e.g. electricity: an advance, then the rest) done at what its payments add up to, and move the item to its next cycle. A bill with nothing paid is refused (record a payment with pay_biller first). done=false reopens the latest bill instead, so more payments can join it.",
+			Mutating:    true,
+			Schema: obj(map[string]*genai.Schema{
+				"biller_id": intg("Required."),
+				"due_date":  str("The bill's due date (list_billers next_due_date). Default: the open one."),
+				"done":      boolean("false = reopen the latest bill. Default true."),
+			}, "biller_id"),
+			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
+				return markBillerDoneTool(ctx, d, uid, args)
 			},
 		},
 		{
@@ -1245,6 +1260,7 @@ func (s *Service) buildTools() []Tool {
 			Schema: obj(map[string]*genai.Schema{
 				"biller_id":  intg("Required."),
 				"payment_id": intg("Required. The cycle's payment id."),
+				"txn_id":     intg("Only take this one transaction out of the bill (a part paid in parts); the rest stay."),
 			}, "biller_id", "payment_id"),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return unlinkBillerPaymentTool(ctx, d, uid, args)
@@ -4314,7 +4330,11 @@ func createTxnTool(ctx context.Context, d *db.DB, uid string, args map[string]an
 		return nil, nil, err
 	}
 	if recurring.Name != "" {
-		return map[string]any{"id": id, "amount": amount, "type": ttype, "recurring": recurring.Name, "recurring_due": recurring.Due},
+		res := map[string]any{"id": id, "amount": amount, "type": ttype, "recurring": recurring.Name, "recurring_due": recurring.Due}
+		if recurring.InParts {
+			res["recurring_bill_so_far"] = recurring.SoFar // a part of a bill paid in parts; mark_biller_done finishes it
+		}
+		return res,
 			map[string]any{"kind": "transaction_created", "id": id, "title": fmt.Sprintf("%s %.2f", ttype, amount), "route": "/finance/transactions"}, nil
 	}
 	return map[string]any{"id": id, "amount": amount, "type": ttype},

@@ -106,6 +106,18 @@ type captureResp struct {
 	// RecurringDue the cycle it paid ("2026-12-05").
 	Recurring    string `json:"recurring,omitempty"`
 	RecurringDue string `json:"recurring_due,omitempty"`
+	RecurringID  int64  `json:"recurring_id,omitempty"`
+	// RecurringInParts: the payment is one part of a bill paid in parts,
+	// still open (RecurringSoFar = its parts so far); the phone offers
+	// Mark done (POST /finance/billers/{id}/done).
+	RecurringInParts bool    `json:"recurring_in_parts,omitempty"`
+	RecurringSoFar   float64 `json:"recurring_so_far,omitempty"`
+}
+
+// tick fills the reply's recurring fields from what MatchRecurring did.
+func (c *captureResp) tick(m db.RecurringMatch) {
+	c.Recurring, c.RecurringDue, c.RecurringID = m.Name, m.Due, m.ID
+	c.RecurringInParts, c.RecurringSoFar = m.InParts, m.SoFar
 }
 
 type captureSuggest struct {
@@ -396,7 +408,7 @@ func captureTransaction(deps Deps) http.HandlerFunc {
 					return
 				}
 				if ok {
-					c.Recurring, c.RecurringDue = m.Name, m.Due
+					c.tick(m)
 				}
 			}
 			if err := tx.Commit(); err != nil {
@@ -667,7 +679,8 @@ func captureTransaction(deps Deps) http.HandlerFunc {
 			internalError(w, r, "match recurring", err)
 			return
 		} else if ok {
-			resp.Recurring, resp.RecurringDue, resp.Label = m.Name, m.Due, moneyLabel(parsed.Amount, m.Title)
+			resp.tick(m)
+			resp.Label = moneyLabel(parsed.Amount, m.Title)
 			finish(resp)
 			return
 		}

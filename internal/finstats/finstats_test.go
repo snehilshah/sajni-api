@@ -338,3 +338,31 @@ func TestRecurringEverydayAndStandouts(t *testing.T) {
 		t.Fatalf("shopping places: %+v", s.Places)
 	}
 }
+
+// A bill paid in parts is compared as a whole bill, once: October's
+// electricity was ₹3,000 + ₹3,930 = ₹6,930; a December bill of ₹4,000 +
+// ₹7,000 = ₹11,000 is 66% more than their average (₹6,625), and a ₹6,320 bill isn't out of the ordinary.
+func TestStandoutsBillsPaidInParts(t *testing.T) {
+	item := int64(6)
+	part := func(id int64, amount float64, bill int64, total float64) Row {
+		return Row{ID: id, Type: "expense", Amount: amount, Title: "Electricity", Plain: true,
+			Recurring: &item, RecurringKind: "bill", RecurringAmount: 6600, RecurringBill: bill, RecurringInParts: true, RecurringBillTotal: total}
+	}
+	var prev []recPay
+	for _, r := range []Row{part(1, 3000, 10, 6930), part(2, 3930, 10, 6930), part(3, 6320, 11, 6320)} {
+		prev = addRecPay(prev, r)
+	}
+	if len(prev) != 2 || prev[0].amount != 6930 || prev[1].amount != 6320 {
+		t.Fatalf("earlier bills: %+v", prev)
+	}
+	toTxn := func(r Row) Txn { return Txn{ID: r.ID, Amount: r.Amount} }
+	catKey := func(r Row) string { return r.Category }
+	_, out := standouts([]Row{part(4, 4000, 12, 11000), part(5, 7000, 12, 11000)}, nil, nil, nil, map[int64][]recPay{item: prev}, catKey, toTxn, true)
+	if len(out) != 1 || out[0].ID != 4 || out[0].Reason != "This bill ₹11,000.00, 66% more than the usual ₹6,625.00" {
+		t.Fatalf("standouts: %+v", out)
+	}
+	_, out = standouts([]Row{part(6, 6320, 13, 6320)}, nil, nil, nil, map[int64][]recPay{item: prev}, catKey, toTxn, true)
+	if len(out) != 0 {
+		t.Fatalf("a usual bill stood out: %+v", out)
+	}
+}

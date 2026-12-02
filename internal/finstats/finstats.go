@@ -45,6 +45,11 @@ type Row struct {
 	RecurringName   string
 	RecurringKind   string
 	RecurringAmount float64
+	// Paid in parts: the bill (fin_biller_payments id) this row is a part
+	// of, and that bill's whole amount; such items compare bills, not rows.
+	RecurringBill      int64
+	RecurringInParts   bool
+	RecurringBillTotal float64
 }
 
 // Spend is the row's signed spending (0 for income).
@@ -256,13 +261,14 @@ func Load(ctx context.Context, d *db.DB, uid string, month time.Time) ([]Row, ti
 	rows, err := d.QueryContext(ctx, `SELECT t.id, t.type, t.amount, t.description,
 			(t.txn_at AT TIME ZONE $4)::date::text, COALESCE(t.category_id, o.id), COALESCE(c.name, o.name, 'Unknown'),
 			COALESCE(c.color, o.color, '#9CA3AF'), COALESCE(s.is_plain, TRUE), COALESCE(s.name, ''),
-			rb.id, COALESCE(rb.name, ''), COALESCE(rb.kind, ''), COALESCE(rb.amount, 0)
+			rb.id, COALESCE(rb.name, ''), COALESCE(rb.kind, ''), COALESCE(rb.amount, 0),
+			COALESCE(rb.bill, 0), COALESCE(rb.in_parts, FALSE), COALESCE(rb.total, 0)
 		FROM fin_transactions t
 		LEFT JOIN fin_categories c ON c.id = t.category_id
 		LEFT JOIN LATERAL (SELECT id, name, color FROM fin_categories
 			WHERE user_id = t.user_id AND fallback AND kind = CASE WHEN t.type = 'income' THEN 'income' ELSE 'expense' END) o ON t.category_id IS NULL
 		LEFT JOIN fin_slates s ON s.id = t.slate_id
-		LEFT JOIN LATERAL (SELECT b.id, b.name, b.kind, b.amount FROM fin_biller_payment_txns x
+		LEFT JOIN LATERAL (SELECT b.id, b.name, b.kind, b.amount, p.id AS bill, b.in_parts, p.amount AS total FROM fin_biller_payment_txns x
 			JOIN fin_biller_payments p ON p.id = x.payment_id
 			JOIN fin_billers b ON b.id = p.biller_id
 			WHERE x.txn_id = t.id AND NOT b.income ORDER BY p.due_date LIMIT 1) rb ON t.type <> 'income'
@@ -278,7 +284,8 @@ func Load(ctx context.Context, d *db.DB, uid string, month time.Time) ([]Row, ti
 		var r Row
 		var day string
 		if err := rows.Scan(&r.ID, &r.Type, &r.Amount, &r.Title, &day, &r.CategoryID, &r.Category, &r.Color, &r.Plain, &r.Slate,
-			&r.Recurring, &r.RecurringName, &r.RecurringKind, &r.RecurringAmount); err != nil {
+			&r.Recurring, &r.RecurringName, &r.RecurringKind, &r.RecurringAmount,
+			&r.RecurringBill, &r.RecurringInParts, &r.RecurringBillTotal); err != nil {
 			return nil, time.Time{}, err
 		}
 		r.Day, _ = time.ParseInLocation("2006-01-02", day, loc)
@@ -432,7 +439,7 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 	bigFrom := month.AddDate(0, 0, -bigWindow)
 	var bigHist []float64
 	// Recurring payments before each row, per item, for "more than usual".
-	recPrev := map[int64][]float64{}
+	recPrev := map[int64][]recPay{}
 	// Per category, Plain expense sizes in the months before this one, and
 	// the titles seen before (first-time spends).
 	histStart := month.AddDate(0, -historyMonth, 0)
@@ -539,7 +546,7 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 					bigHist = append(bigHist, r.Amount)
 				}
 				if rec && r.Type == "expense" {
-					recPrev[*r.Recurring] = append(recPrev[*r.Recurring], r.Amount)
+					recPrev[*r.Recurring] = addRecPay(recPrev[*r.Recurring], r)
 				}
 			}
 		}
@@ -808,12 +815,41 @@ func bigLine(sizes []float64) float64 {
 	return 0
 }
 
+// recPay is one earlier recurring payment: a row, or for an item paid in
+// parts a whole bill (bill = its id, amount = its total).
+type recPay struct {
+	bill   int64
+	amount float64
+}
+
+// addRecPay adds a row to an item's earlier payments; the parts of one bill
+// count once, as the bill.
+func addRecPay(prev []recPay, r Row) []recPay {
+	if !r.RecurringInParts {
+		return append(prev, recPay{amount: r.Amount})
+	}
+	for _, p := range prev {
+		if p.bill == r.RecurringBill {
+			return prev
+		}
+	}
+	return append(prev, recPay{bill: r.RecurringBill, amount: r.RecurringBillTotal})
+}
+
+func amounts(ps []recPay) []float64 {
+	out := make([]float64, len(ps))
+	for i, p := range ps {
+		out[i] = p.amount
+	}
+	return out
+}
+
 // standouts lists the month's payments out of the ordinary, biggest first:
 // everyday Plain expenses at or above "big for you" that aren't the usual
 // size for their category, and recurring ones well above their usual amount. hist is the 90 days of everyday Plain expenses
 // before the month; with fewer than bigMinRows, this month's join it (a first
 // month still has a line). hadHistory: anything was recorded before.
-func standouts(this []Row, hist []float64, sizes map[string][]float64, seen map[string]bool, recPrev map[int64][]float64,
+func standouts(this []Row, hist []float64, sizes map[string][]float64, seen map[string]bool, recPrev map[int64][]recPay,
 	catKey func(Row) string, toTxn func(Row) Txn, hadHistory bool) (*float64, []Txn) {
 	if len(hist) < bigMinRows {
 		hist = append([]float64(nil), hist...)
@@ -829,6 +865,7 @@ func standouts(this []Row, hist []float64, sizes map[string][]float64, seen map[
 	}
 	out := []Txn{}
 	seenNow := map[string]bool{}
+	billSeen := map[int64]bool{}
 	for _, r := range this {
 		if r.Type != "expense" || !r.Plain {
 			continue
@@ -837,10 +874,32 @@ func standouts(this []Row, hist []float64, sizes map[string][]float64, seen map[
 		first := !seen[mk] && !seenNow[mk]
 		seenNow[mk] = true
 		reason := ""
-		if r.Recurring != nil {
+		if r.Recurring != nil && r.RecurringInParts {
+			// A bill paid in parts: the whole bill against earlier bills'
+			// average, once (on its first part this month).
+			if billSeen[r.RecurringBill] {
+				continue
+			}
+			billSeen[r.RecurringBill] = true
+			usual, n := 0.0, 0
+			for _, p := range recPrev[*r.Recurring] {
+				if p.bill != r.RecurringBill {
+					usual += p.amount
+					n++
+				}
+			}
+			if n > 0 {
+				usual /= float64(n)
+			} else {
+				usual = r.RecurringAmount
+			}
+			if total := r.RecurringBillTotal; usual > 0 && total >= billOver*usual {
+				reason = fmt.Sprintf("This bill ₹%s, %.0f%% more than the usual ₹%s", money(total), (total/usual-1)*100, money(usual))
+			}
+		} else if r.Recurring != nil {
 			// Fixed items against the last payment, bills that vary against
 			// their average; the item's own amount before any payment.
-			prev, usual, over := recPrev[*r.Recurring], r.RecurringAmount, billOver
+			prev, usual, over := amounts(recPrev[*r.Recurring]), r.RecurringAmount, billOver
 			if r.RecurringKind == "subscription" {
 				over = fixedOver
 				if len(prev) > 0 {

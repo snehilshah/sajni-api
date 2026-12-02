@@ -1260,6 +1260,10 @@ func createTransaction(deps Deps) http.HandlerFunc {
 		out := map[string]any{"id": id}
 		if recurring.Name != "" {
 			out["recurring"] = recurring.Name // the item it paid
+			out["recurring_id"], out["recurring_due"] = recurring.ID, recurring.Due
+			if recurring.InParts {
+				out["recurring_in_parts"], out["recurring_so_far"] = true, recurring.SoFar
+			}
 		}
 		writeJSON(w, 201, out)
 	}

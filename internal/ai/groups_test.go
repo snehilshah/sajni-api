@@ -100,6 +100,7 @@ func TestRoutingGoldenPrompts(t *testing.T) {
 		{prompt: "what did the Goa trip cost?", need: []string{"list_slates"}},
 		{prompt: "why is this month so high?", need: []string{"finance_month"}},
 		{prompt: "what made my food spending go up this month?", need: []string{"finance_category"}},
+		{prompt: "mark the electricity bill done", need: []string{"mark_biller_done"}},
 		{prompt: "when does my Netflix subscription renew?", need: []string{"list_billers"}},
 		{prompt: "did home contrib go this month? it's recurring", need: []string{"list_billers"}},
 		{prompt: "that recurring match was wrong, undo it", need: []string{"unlink_biller_payment"}},
