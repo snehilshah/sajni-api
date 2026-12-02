@@ -1170,7 +1170,7 @@ func (s *Service) buildTools() []Tool {
 		},
 		{
 			Name:        "list_billers",
-			Description: "List the user's recurring items (shown as Billers): payments that repeat (Home Contrib, ChatGPT, electricity) and money expected in (income: true, e.g. Salary). kind 'subscription' = a fixed amount, 'bill' = it varies (amount is an estimate). Each has its next due date, account, frequency and whether Sajni posts it by itself (auto_renew); otherwise it waits for the payment, which ticks it when one that fits is recorded. state is 'due', 'paid' (this cycle is done) or 'not_recorded' (its day passed with nothing recorded). suggestions lists things paid monthly that aren't items yet (offer to make one; never create without the user). Use for 'what's coming up?' or 'did Home Contrib go?'.",
+			Description: "List the user's recurring items (shown as Billers): payments that repeat (Home Contrib, ChatGPT, electricity) and money expected in (income: true, e.g. Salary). kind 'subscription' = a fixed amount, 'bill' = it varies (amount is an estimate). Each has its next due date, account, frequency and whether Sajni posts it by itself (auto_renew); otherwise it waits for the payment, which ticks it when one that fits is recorded. state is 'upcoming' (more than 3 days off, nothing to pay yet), 'due' (3 days or less), 'paid' (this cycle is done) or 'not_recorded' (its day passed with nothing recorded). suggestions lists things paid monthly that aren't items yet (offer to make one; never create without the user). Use for 'what's coming up?' or 'did Home Contrib go?'.",
 			Schema: obj(map[string]*genai.Schema{
 				"include_archived": boolean("Include archived rows."),
 			}),

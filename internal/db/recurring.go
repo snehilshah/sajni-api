@@ -20,9 +20,10 @@ import (
 // marks money expected in (Salary). The API, its cron and the AI tools all
 // pay through PayRecurring.
 
-// RecurringBefore: a paid item reads "Paid" until this many days before its
-// next due date, then "Due". (Which cycle a payment pays is
-// RecurringCycleOn's, from the due dates alone.)
+// RecurringBefore: an item reads "Due" from this many days before its next
+// due date; until then it reads "Paid" (its last cycle is done) or
+// "Upcoming". (Which cycle a payment pays is RecurringCycleOn's, from the
+// due dates alone.)
 const RecurringBefore = 3
 
 // RecurringFrequencies are the repeat choices, in the order clients list them.
@@ -455,19 +456,24 @@ func nullInt(v sql.NullInt64) any {
 
 // RecurringState says how an item's row reads: "paid" (the cycle before next
 // is paid and next's window hasn't opened; date = when it was paid),
-// "not_recorded" (next is past, or it's its day after 8 pm; date = next) or
-// "due" (date = next). lastDue/lastPaid are the newest payment's dates ("" =
-// none); now is the user's local time.
+// "not_recorded" (next is past, or it's its day after 8 pm; date = next),
+// "due" (next is RecurringBefore days away or less; date = next) or
+// "upcoming" (further off with no cycle recorded: Mahanagar Gas paid before
+// it was an item; date = next). lastDue/lastPaid are the newest payment's
+// dates ("" = none); now is the user's local time.
 func RecurringState(next time.Time, lastDue, lastPaid string, now time.Time) (string, string) {
 	today, _ := time.Parse("2006-01-02", now.Format("2006-01-02"))
 	nextS := next.Format("2006-01-02")
 	if today.After(next) || (today.Equal(next) && now.Hour() >= 20) {
 		return "not_recorded", nextS
 	}
-	if lastDue != "" && lastDue < nextS && today.Before(next.AddDate(0, 0, -RecurringBefore)) {
+	if !today.Before(next.AddDate(0, 0, -RecurringBefore)) {
+		return "due", nextS
+	}
+	if lastDue != "" && lastDue < nextS {
 		return "paid", lastPaid
 	}
-	return "due", nextS
+	return "upcoming", nextS
 }
 
 // UnlinkRecurringPayment undoes one recorded cycle (a payment Sajni attached
