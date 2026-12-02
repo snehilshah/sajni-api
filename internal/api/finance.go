@@ -101,6 +101,7 @@ func registerFinanceRoutes(mux *http.ServeMux, deps Deps) {
 	mux.HandleFunc("GET /api/finance/overview", financeOverview(deps))
 	mux.HandleFunc("GET /api/finance/cards/bills", listCardBills(deps))
 	mux.HandleFunc("GET /api/finance/analytics", financeAnalytics(deps))
+	mux.HandleFunc("GET /api/finance/analytics/category", financeAnalyticsCategory(deps))
 	mux.HandleFunc("GET /api/finance/networth/history", networthHistory(deps))
 	mux.HandleFunc("POST /api/finance/networth/snapshot", networthSnapshot(deps))
 
@@ -2499,12 +2500,42 @@ func financeAnalytics(deps Deps) http.HandlerFunc {
 			errJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		rows, first, err := finstats.Load(r.Context(), d, uid, month)
+		rep, err := finstats.Build(r.Context(), d, uid, month, now)
 		if err != nil {
 			internalError(w, r, "load finance analytics", err)
 			return
 		}
-		writeJSON(w, 200, finstats.Compute(rows, month, now, first))
+		writeJSON(w, 200, rep)
+	}
+}
+
+// financeAnalyticsCategory: GET /api/finance/analytics/category?month=&category_id=
+// is one category's panel (finstats.CategoryReport).
+func financeAnalyticsCategory(deps Deps) http.HandlerFunc {
+	d := deps.DB
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid := userID(r.Context())
+		now := userNow(d, uid)
+		month, err := finstats.ParseMonth(r.URL.Query().Get("month"), now)
+		if err != nil {
+			errJSON(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		catID, err := strconv.ParseInt(r.URL.Query().Get("category_id"), 10, 64)
+		if err != nil || catID <= 0 {
+			errJSON(w, http.StatusBadRequest, "category_id is required")
+			return
+		}
+		rep, err := finstats.BuildCategory(r.Context(), d, uid, catID, month, now)
+		if errors.Is(err, sql.ErrNoRows) {
+			errJSON(w, http.StatusNotFound, "No such spending category.")
+			return
+		}
+		if err != nil {
+			internalError(w, r, "load category analytics", err)
+			return
+		}
+		writeJSON(w, 200, rep)
 	}
 }
 

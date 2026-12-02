@@ -529,12 +529,23 @@ func (s *Service) buildTools() []Tool {
 		},
 		{
 			Name:        "finance_month",
-			Description: "How a month's money went, for 'why is this month so high', 'what did I spend on', savings questions: spent (expenses + adjusted lends − refunds; lends and split shares excluded), income, saved and savings rate; vs_usual (Plain spending to the same day, or the whole month once it's over, minus the average of up to 3 earlier months the user recorded in full; usual_basis names them, e.g. 'October' — say 'vs October' when it is one month); projected month end; categories with change vs usual (positive = driving it up, negative = holding it down; rows still waiting for a category show as Unknown); top merchants by title; the 5 largest spends; unusual ones with a reason; a 12-month trend. Slates count in totals but not in comparisons. Read-only.",
+			Description: "How a month's money went, for 'why is this month so high', 'what did I spend on', savings questions: spent (expenses + adjusted lends − refunds; lends and split shares excluded), split into recurring (payments linked to a Recurring item: Home Contrib, subscriptions, bills) and everyday (the rest); income, saved and savings rate; vs_usual and everyday_vs_usual (Plain spending to the same day, or the whole month once it's over, minus the average of up to 3 earlier months the user recorded in full; usual_basis names them, e.g. 'October': say 'vs October' when it is one month); early = before the 5th, when salary and card bills haven't come in, so don't compare yet; projected month end; categories with change vs usual (positive = driving it up, negative = holding it down; rows still waiting for a category show as Unknown); standouts: payments out of the ordinary with a reason (everyday ones at or above big_line, the size at which payments made up half of the last 90 days' everyday spending; recurring ones well above their usual amount); places (everyday spending by title, with counts); recurring_items: this month's cycles of Recurring items (paid, to_come, not_recorded; last = the cycle before's amount); a 12-month trend with recurring and everyday. Slates count in totals but not in comparisons. For what's inside one category use finance_category. Read-only.",
 			Schema: obj(map[string]*genai.Schema{
 				"month": str("YYYY-MM. Defaults to this month."),
 			}),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return financeMonthTool(ctx, d, uid, args)
+			},
+		},
+		{
+			Name:        "finance_category",
+			Description: "One spending category in a month, for 'why is Food so high', 'what made subscriptions go up', 'what did I spend on Party': spent, count, typical payment, usual and change (as finance_month), its spending in the last six months, places (titles) with each one's change vs usual (what moved it, rises and falls), every payment that month (newest first; refunds negative; recurring = linked to a Recurring item), and for_others (what was paid for other people in it, not counted in spent). category_id comes from finance_month's categories or list_categories. Read-only.",
+			Schema: obj(map[string]*genai.Schema{
+				"category_id": intg("The spending category's id."),
+				"month":       str("YYYY-MM. Defaults to this month."),
+			}, "category_id"),
+			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
+				return financeCategoryTool(ctx, d, uid, args)
 			},
 		},
 		{
@@ -4518,12 +4529,36 @@ func financeMonthTool(ctx context.Context, d *db.DB, uid string, args map[string
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, first, err := finstats.Load(ctx, d, uid, month)
+	rep, err := finstats.Build(ctx, d, uid, month, now)
 	if err != nil {
 		return nil, nil, err
 	}
-	rep := finstats.Compute(rows, month, now, first)
-	rep.Cumulative, rep.Daily = nil, nil
+	// The chart data and what standouts and places already say are left out.
+	rep.Cumulative, rep.Daily, rep.Days, rep.Largest, rep.Unusual = nil, nil, nil, nil, nil
+	if len(rep.Places) > 10 {
+		rep.Places = rep.Places[:10]
+	}
+	return rep, nil, nil
+}
+
+// financeCategoryTool is one category's panel in Finance → Analytics.
+func financeCategoryTool(ctx context.Context, d *db.DB, uid string, args map[string]any) (any, map[string]any, error) {
+	now := time.Now().In(userTZLoc(ctx, d, uid))
+	month, err := finstats.ParseMonth(strings.TrimSpace(argStr(args, "month")), now)
+	if err != nil {
+		return nil, nil, err
+	}
+	catID := int64(argInt(args, "category_id", 0))
+	if catID <= 0 {
+		return nil, nil, fmt.Errorf("category_id is required (list_categories gives the ids)")
+	}
+	rep, err := finstats.BuildCategory(ctx, d, uid, catID, month, now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, fmt.Errorf("no spending category %d", catID)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
 	return rep, nil, nil
 }
 

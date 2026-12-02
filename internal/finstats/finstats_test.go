@@ -1,6 +1,8 @@
 package finstats
 
 import (
+	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -222,5 +224,117 @@ func TestMoney(t *testing.T) {
 		if got := money(in); got != want {
 			t.Fatalf("money(%v) = %s, want %s", in, got, want)
 		}
+	}
+}
+
+// Recurring and everyday, the owner's November: Home Contrib and the
+// electricity bill are linked to Recurring items; Smoke and lunches are
+// daily; Souled Store, a concert and a big dinner stand out.
+func TestRecurringEverydayAndStandouts(t *testing.T) {
+	ist, _ := time.LoadLocation("Asia/Kolkata")
+	day := func(s string) time.Time { d, _ := time.ParseInLocation("2006-01-02", s, ist); return d }
+	home, smoke, food, shop, party, bills := int64(1), int64(2), int64(3), int64(4), int64(5), int64(6)
+	names := map[int64]string{home: "Home Contrib", smoke: "Smoke", food: "Food", shop: "Shopping", party: "Party", bills: "Bills & Utilities"}
+	homeItem, elecItem := int64(3), int64(6)
+	var id int64
+	row := func(date string, amount float64, title string, cat int64) Row {
+		id++
+		c := cat
+		return Row{ID: id, Type: "expense", Amount: amount, Title: title, Day: day(date), CategoryID: &c, Category: names[cat], Plain: true}
+	}
+	rec := func(r Row, item int64, kind string, amount float64) Row {
+		r.Recurring, r.RecurringKind, r.RecurringAmount = &item, kind, amount
+		return r
+	}
+	var rows []Row
+	for _, m := range []string{"2026-10", "2026-11"} {
+		for d := 1; d <= 30; d++ {
+			rows = append(rows, row(fmt.Sprintf("%s-%02d", m, d), 22, "Smoke", smoke))
+		}
+		for d := 2; d <= 16; d += 2 {
+			rows = append(rows, row(fmt.Sprintf("%s-%02d", m, d), 200, "Lunch", food))
+		}
+	}
+	rows = append(rows,
+		row("2026-10-01", 1950, "Zara Perfume", shop),
+		rec(row("2026-10-05", 22000, "Home Contrib", home), homeItem, "subscription", 22000),
+		rec(row("2026-11-06", 22000, "Home Contrib", home), homeItem, "subscription", 22000),
+		row("2026-11-15", 1475, "Bhagat Tarachand", food),
+		row("2026-11-22", 3342, "Martin Garrix Concert", party),
+		row("2026-11-27", 9618, "Souled Store", shop),
+		rec(row("2026-11-30", 6320, "MSEDCL Electricity", bills), elecItem, "bill", 3930),
+	)
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Day.Before(rows[j].Day) })
+	dec := time.Date(2026, 12, 2, 9, 0, 0, 0, ist)
+	nov, _ := ParseMonth("2026-11", dec)
+	r := Compute(rows, nov, dec, day("2026-10-01"))
+
+	if r.Recurring != 28320 || r.Everyday != 16695 || r.Spent != 45015 || r.Early {
+		t.Fatalf("split: recurring %v everyday %v spent %v early %v", r.Recurring, r.Everyday, r.Spent, r.Early)
+	}
+	// October's everyday, whole month: 660 + 1,600 + 1,950.
+	if r.EverydayUsual == nil || *r.EverydayUsual != 4210 || *r.EverydayVsUsual != 12485 || r.EverydayLastMonth != 4210 {
+		t.Fatalf("everyday usual: %v vs %v last %v", r.EverydayUsual, r.EverydayVsUsual, r.EverydayLastMonth)
+	}
+	// Half of October's everyday money was in payments of ₹200 or more.
+	if r.BigLine == nil || *r.BigLine != 200 {
+		t.Fatalf("big line: %v", r.BigLine)
+	}
+	// The lunches reach the line but are the usual Food size; Home Contrib
+	// is its usual amount; the bill is 61% over its estimate.
+	want := []struct{ title, reason string }{
+		{"Souled Store", "First time here"},
+		{"MSEDCL Electricity", "61% more than the usual ₹3,930.00"},
+		{"Martin Garrix Concert", "First time here"},
+		{"Bhagat Tarachand", "7.4× your usual Food payment (₹200.00)"},
+	}
+	if len(r.Standouts) != len(want) {
+		t.Fatalf("standouts: %+v", r.Standouts)
+	}
+	for i, w := range want {
+		if s := r.Standouts[i]; s.Title != w.title || s.Reason != w.reason {
+			t.Fatalf("standout %d: %+v, want %+v", i, s, w)
+		}
+	}
+	if !r.Standouts[1].Recurring || r.Standouts[0].Recurring {
+		t.Fatalf("recurring flags: %+v", r.Standouts)
+	}
+	if len(r.Days) != 30 || r.Days[26].Items[0].Title != "Souled Store" || r.Days[5].Everyday != 222 || r.Days[5].Spent != 22222 || !r.Days[5].Items[0].Recurring {
+		t.Fatalf("days: %+v %+v", r.Days[26], r.Days[5])
+	}
+	if r.Cumulative[29].ThisEveryday == nil || *r.Cumulative[29].ThisEveryday != 16695 || r.Cumulative[29].LastEveryday != 4210 {
+		t.Fatalf("everyday line: %+v", r.Cumulative[29])
+	}
+	if r.Places[0].Name != "Souled Store" || r.Places[2].Name != "Lunch" || r.Places[3].Name != "Bhagat Tarachand" {
+		t.Fatalf("places: %+v", r.Places[:3])
+	}
+	for _, p := range r.Places {
+		if p.Name == "Smoke" && (p.Count != 30 || p.Avg != 22) || p.Name == "Home Contrib" {
+			t.Fatalf("place: %+v", p)
+		}
+	}
+	if m := r.Trend[len(r.Trend)-1]; m.Recurring != 28320 || m.Everyday != 16695 {
+		t.Fatalf("trend: %+v", m)
+	}
+	// Before the 5th it's too early to compare.
+	if e := Compute(rows, nov, time.Date(2026, 11, 3, 9, 0, 0, 0, ist), day("2026-10-01")); !e.Early || e.CompareFrom != 5 {
+		t.Fatalf("early: %v", e.Early)
+	}
+
+	// Food's panel: what moved it is the dinner; lunches held level.
+	f := ComputeCategory(rows, nov, dec, day("2026-10-01"), food)
+	if f.Name != "Food" || f.Spent != 3075 || f.Count != 9 || f.Typical == nil || *f.Typical != 200 || *f.Change != 1475 {
+		t.Fatalf("food: %+v", f)
+	}
+	if len(f.Places) != 2 || f.Places[0].Name != "Bhagat Tarachand" || *f.Places[0].Change != 1475 || *f.Places[1].Change != 0 {
+		t.Fatalf("food places: %+v", f.Places)
+	}
+	if len(f.Months) != 2 || f.Months[0].Spent != 1600 || f.Months[1].Spent != 3075 || f.Payments[0].Date != "2026-11-16" || f.Payments[1].Title != "Bhagat Tarachand" {
+		t.Fatalf("food months/payments: %+v %+v", f.Months, f.Payments[0])
+	}
+	// Shopping: Souled Store up, the perfume not bought again.
+	s := ComputeCategory(rows, nov, dec, day("2026-10-01"), shop)
+	if len(s.Places) != 2 || s.Places[0].Name != "Souled Store" || s.Places[1].Name != "Zara Perfume" || *s.Places[1].Change != -1950 {
+		t.Fatalf("shopping places: %+v", s.Places)
 	}
 }

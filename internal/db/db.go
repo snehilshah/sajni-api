@@ -1001,7 +1001,6 @@ func (d *DB) ensureSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_fin_billers_user ON fin_billers(user_id);
 	CREATE INDEX IF NOT EXISTS idx_fin_billers_due ON fin_billers(user_id, next_due_date) WHERE archived = FALSE;
-	ALTER TABLE fin_billers ADD COLUMN IF NOT EXISTS bill_day INTEGER;
 
 	-- "Make it recurring?" suggestions the owner dismissed ("It doesn't
 	-- repeat"); key = income:title:account (db.RecurringSuggestions).

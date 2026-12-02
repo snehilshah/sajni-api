@@ -27,7 +27,7 @@ var toolGroup = map[string]string{
 	"update_reminder": "reminders", "delete_reminder": "reminders", "snooze_reminder": "reminders",
 	"skip_reminder_occurrence": "reminders", "delete_reminder_history": "reminders",
 	// money
-	"delete_transaction": "money", "finance_month": "money",
+	"delete_transaction": "money", "finance_month": "money", "finance_category": "money",
 	"list_finance_budgets": "money", "create_budget": "money", "list_slates": "money", "create_slate": "money",
 	"update_slate": "money", "move_transactions_to_slate": "money", "list_captures": "money",
 	"set_capture_tracking": "money", "list_billers": "money", "list_card_bills": "money", "create_biller": "money", "pay_biller": "money",
