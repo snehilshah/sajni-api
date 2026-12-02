@@ -230,6 +230,19 @@ func TestRecurringItemsTickThemselves(t *testing.T) {
 	if missed != 1 {
 		t.Fatalf("missed alerts: %d", missed)
 	}
+	// Gas, its bill comes today, due in 10 days: from 9 am "the bill is
+	// out", once.
+	if now := time.Now().In(ist); now.Hour() >= 9 {
+		gas := int64(call("POST", "/api/finance/billers", map[string]any{"name": "Mahanagar Gas", "kind": "bill", "amount": 981, "frequency": "bimonthly",
+			"next_due_date": now.AddDate(0, 0, 10).Format("2006-01-02"), "bill_day": now.Day()})["id"].(float64))
+		ProcessBillerCron(context.Background(), deps)
+		ProcessBillerCron(context.Background(), deps)
+		var out int
+		d.QueryRow(`SELECT COUNT(*) FROM fin_biller_alerts WHERE biller_id = $1 AND kind = 'bill_out'`, gas).Scan(&out)
+		if out != 1 {
+			t.Fatalf("bill-out alerts: %d", out)
+		}
+	}
 	// MSEDCL Electricity: any card (whichever has the offer), due the 16th,
 	// paid when the bill arrives. The concert on the same card, in the same
 	// stretch and amount range, isn't it; the card's SMS alone names no one;
@@ -276,20 +289,49 @@ func TestRecurringStatesUnlinkAndSuggestions(t *testing.T) {
 	day := func(s string) time.Time { v, _ := time.Parse("2006-01-02", s); return v }
 	at := func(s string) time.Time { v, _ := time.Parse("2006-01-02 15:04", s); return v }
 	for _, c := range []struct {
-		next, lastDue, lastPaid, now, state, date string
+		next, lastDue, lastPaid, now string
+		billDay                      int
+		state, date                  string
 	}{
-		{"2026-12-05", "2026-11-05", "2026-11-06", "2026-11-20 10:00", "paid", "2026-11-06"},
-		{"2026-12-05", "2026-11-05", "2026-11-06", "2026-12-03 10:00", "due", "2026-12-05"},
-		{"2026-12-05", "", "", "2026-12-05 19:59", "due", "2026-12-05"},
-		{"2027-01-16", "", "", "2026-12-02 10:00", "upcoming", "2027-01-16"},
-		{"2027-01-16", "", "", "2027-01-12 23:59", "upcoming", "2027-01-16"},
-		{"2027-01-16", "", "", "2027-01-13 00:00", "due", "2027-01-16"},
-		{"2026-12-05", "", "", "2026-12-05 20:00", "not_recorded", "2026-12-05"},
-		{"2026-12-05", "2026-11-05", "2026-11-06", "2026-12-07 09:00", "not_recorded", "2026-12-05"},
+		// Home Contrib (fixed): paid late on 6 Nov for 5 Nov, so "Paid" that
+		// day, then nothing owed until 5 Dec.
+		{"2026-12-05", "2026-11-05", "2026-11-06", "2026-11-06 10:00", 0, "paid", "2026-11-06"},
+		{"2026-12-05", "2026-11-05", "2026-11-06", "2026-11-07 10:00", 0, "upcoming", "2026-12-05"},
+		{"2026-12-05", "2026-11-05", "2026-11-06", "2026-12-05 19:59", 0, "upcoming", "2026-12-05"},
+		{"2026-12-05", "", "", "2026-12-05 20:00", 0, "not_recorded", "2026-12-05"},
+		{"2026-12-05", "2026-11-05", "2026-11-06", "2026-12-07 09:00", 0, "not_recorded", "2026-12-05"},
+		// Electricity, bill on the 26th: paid 30 Nov for 16 Dec; "Paid" until
+		// 16 Dec, then the 16 Jan bill comes 26 Dec.
+		{"2027-01-16", "2026-12-16", "2026-11-30", "2026-12-02 10:00", 26, "paid", "2026-11-30"},
+		{"2027-01-16", "2026-12-16", "2026-11-30", "2026-12-16 21:00", 26, "paid", "2026-11-30"},
+		{"2027-01-16", "2026-12-16", "2026-11-30", "2026-12-17 10:00", 26, "awaiting_bill", "2026-12-26"},
+		{"2027-01-16", "2026-12-16", "2026-11-30", "2026-12-26 00:00", 26, "due", "2027-01-16"},
+		{"2027-01-16", "2026-12-16", "2026-11-30", "2027-01-16 20:00", 26, "not_recorded", "2027-01-16"},
+		// Gas every 2 months, bill on the 1st, nothing recorded yet.
+		{"2027-01-16", "", "", "2026-12-02 10:00", 1, "awaiting_bill", "2027-01-01"},
+		{"2027-01-16", "", "", "2027-01-01 09:00", 1, "due", "2027-01-16"},
 	} {
-		if s, d := db.RecurringState(day(c.next), c.lastDue, c.lastPaid, at(c.now)); s != c.state || d != c.date {
-			t.Errorf("%s on %s: %s %s, want %s %s", c.next, c.now, s, d, c.state, c.date)
+		if s, d := db.RecurringState(day(c.next), c.lastDue, c.lastPaid, at(c.now), c.billDay); s != c.state || d != c.date {
+			t.Errorf("%s on %s (bill day %d): %s %s, want %s %s", c.next, c.now, c.billDay, s, d, c.state, c.date)
 		}
+	}
+	for _, c := range []struct {
+		next    string
+		billDay int
+		want    string
+	}{
+		{"2027-01-16", 26, "2026-12-26"},
+		{"2027-01-16", 1, "2027-01-01"},
+		{"2027-01-16", 16, "2027-01-16"},
+		{"2027-03-05", 31, "2027-02-28"},
+	} {
+		if got := db.RecurringBillDate(day(c.next), c.billDay).Format("2006-01-02"); got != c.want {
+			t.Errorf("bill date for %s, day %d: %s, want %s", c.next, c.billDay, got, c.want)
+		}
+	}
+	if db.RecurringBillDay("subscription", false, "monthly", 5) != 0 || db.RecurringBillDay("bill", true, "monthly", 5) != 0 ||
+		db.RecurringBillDay("bill", false, "weekly", 5) != 0 || db.RecurringBillDay("bill", false, "bimonthly", 1) != 1 {
+		t.Error("RecurringBillDay: only a varying bill paid out, monthly or less often")
 	}
 
 	dsn := dbtest.URL(t)

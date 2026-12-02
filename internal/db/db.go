@@ -992,6 +992,7 @@ func (d *DB) ensureSchema() error {
 		notes           TEXT        NOT NULL DEFAULT '',
 		archived        BOOLEAN     NOT NULL DEFAULT FALSE,
 		income          BOOLEAN     NOT NULL DEFAULT FALSE,  -- money expected in (Salary), not a payment out
+		bill_day        INTEGER,  -- a varying bill's day of the month its bill comes (null = none): Due from then (db.RecurringBillDate)
 		last_run_at     TIMESTAMPTZ,
 		created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -1000,6 +1001,7 @@ func (d *DB) ensureSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_fin_billers_user ON fin_billers(user_id);
 	CREATE INDEX IF NOT EXISTS idx_fin_billers_due ON fin_billers(user_id, next_due_date) WHERE archived = FALSE;
+	ALTER TABLE fin_billers ADD COLUMN IF NOT EXISTS bill_day INTEGER;
 
 	-- "Make it recurring?" suggestions the owner dismissed ("It doesn't
 	-- repeat"); key = income:title:account (db.RecurringSuggestions).

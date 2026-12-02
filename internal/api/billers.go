@@ -56,8 +56,12 @@ type billerResp struct {
 	Notes         string  `json:"notes"`
 	Archived      bool    `json:"archived"`
 	Income        bool    `json:"income"`
-	// State: "due" (or expected), "paid" (this cycle is done; StateDate =
-	// when) or "not_recorded" (its day has passed, or it's after 8 pm).
+	// BillDay: a varying bill's day of the month its bill comes (null = none).
+	BillDay *int `json:"bill_day"`
+	// State (db.RecurringState): "upcoming" (nothing owed yet; StateDate =
+	// the due date), "awaiting_bill" (StateDate = when the bill comes),
+	// "due" (the bill has come; StateDate = the due date), "paid" (StateDate
+	// = when) or "not_recorded" (its day has passed, or it's after 8 pm).
 	State          string   `json:"state"`
 	StateDate      string   `json:"state_date"`
 	LastPaidDate   *string  `json:"last_paid_date"`
@@ -79,7 +83,7 @@ func listBillers(deps Deps) http.HandlerFunc {
 
 		q := `SELECT b.id, b.name, b.kind, b.amount, b.frequency, b.next_due_date::text,
 			b.account_id, a.name, b.category_id, c.name, c.color,
-			b.auto_renew, b.remind_task, b.alert_days, b.color, b.notes, b.archived, b.income,
+			b.auto_renew, b.remind_task, b.alert_days, b.color, b.notes, b.archived, b.income, b.bill_day,
 			(SELECT MAX(paid_date)::text FROM fin_biller_payments p WHERE p.biller_id = b.id),
 			(SELECT amount FROM fin_biller_payments p WHERE p.biller_id = b.id ORDER BY paid_date DESC, id DESC LIMIT 1),
 			b.created_at::text,
@@ -106,14 +110,18 @@ func listBillers(deps Deps) http.HandlerFunc {
 			var lastDue string
 			rows.Scan(&b.ID, &b.Name, &b.Kind, &b.Amount, &b.Frequency, &b.NextDueDate,
 				&b.AccountID, &b.AccountName, &b.CategoryID, &b.CategoryName, &b.CategoryColor,
-				&b.AutoRenew, &b.RemindTask, &b.AlertDays, &b.Color, &b.Notes, &b.Archived, &b.Income,
+				&b.AutoRenew, &b.RemindTask, &b.AlertDays, &b.Color, &b.Notes, &b.Archived, &b.Income, &b.BillDay,
 				&b.LastPaidDate, &b.LastPaidAmount, &b.CreatedAt, &lastDue)
 			next, _ := time.Parse("2006-01-02", b.NextDueDate)
 			lastPaid := ""
 			if b.LastPaidDate != nil {
 				lastPaid = *b.LastPaidDate
 			}
-			b.State, b.StateDate = db.RecurringState(next, lastDue, lastPaid, now)
+			billDay := 0
+			if b.BillDay != nil {
+				billDay = *b.BillDay
+			}
+			b.State, b.StateDate = db.RecurringState(next, lastDue, lastPaid, now, db.RecurringBillDay(b.Kind, b.Income, b.Frequency, billDay))
 			out = append(out, b)
 		}
 		writeJSON(w, 200, out)
@@ -138,6 +146,7 @@ func createBiller(deps Deps) http.HandlerFunc {
 			Color       string  `json:"color"`
 			Notes       string  `json:"notes"`
 			Income      bool    `json:"income"`
+			BillDay     *int    `json:"bill_day"`
 		}
 		if err := readJSON(r, &body); err != nil {
 			errJSON(w, 400, "invalid json")
@@ -185,6 +194,11 @@ func createBiller(deps Deps) http.HandlerFunc {
 		if body.AlertDays != nil && *body.AlertDays >= 0 {
 			alertDays = *body.AlertDays
 		}
+		billDay, ok := billDayArg(body.BillDay)
+		if !ok {
+			errJSON(w, 400, "Pick a bill day from 1 to 31.")
+			return
+		}
 		if body.AutoRenew && body.AccountID == nil {
 			errJSON(w, 400, "Auto-renew needs an account to charge.")
 			return
@@ -203,10 +217,10 @@ func createBiller(deps Deps) http.HandlerFunc {
 		var id int64
 		err = d.QueryRow(`INSERT INTO fin_billers
 			(user_id, name, kind, amount, frequency, next_due_date, anchor_day, account_id, category_id,
-			 auto_renew, remind_task, alert_days, color, notes, income)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
+			 auto_renew, remind_task, alert_days, color, notes, income, bill_day)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
 			uid, body.Name, body.Kind, body.Amount, body.Frequency, body.NextDueDate, due.Day(), body.AccountID, body.CategoryID,
-			body.AutoRenew, body.RemindTask, alertDays, body.Color, body.Notes, body.Income).Scan(&id)
+			body.AutoRenew, body.RemindTask, alertDays, body.Color, body.Notes, body.Income, billDay).Scan(&id)
 		if err != nil {
 			errJSON(w, 500, err.Error())
 			return
@@ -239,6 +253,8 @@ func updateBiller(deps Deps) http.HandlerFunc {
 			Notes       *string  `json:"notes"`
 			Archived    *bool    `json:"archived"`
 			Income      *bool    `json:"income"`
+			// 0 clears it.
+			BillDay *int `json:"bill_day"`
 		}
 		if err := readJSON(r, &body); err != nil {
 			errJSON(w, 400, "invalid json")
@@ -344,6 +360,14 @@ func updateBiller(deps Deps) http.HandlerFunc {
 		if body.Income != nil {
 			add("income", *body.Income)
 		}
+		if body.BillDay != nil {
+			v, ok := billDayArg(body.BillDay)
+			if !ok {
+				errJSON(w, 400, "Pick a bill day from 1 to 31.")
+				return
+			}
+			add("bill_day", v)
+		}
 		args = append(args, id, uid)
 		q := "UPDATE fin_billers SET " + strings.Join(set, ", ") +
 			" WHERE id = $" + itoa(ph) + " AND user_id = $" + itoa(ph+1)
@@ -353,6 +377,18 @@ func updateBiller(deps Deps) http.HandlerFunc {
 		}
 		writeJSON(w, 200, map[string]string{"status": "ok"})
 	}
+}
+
+// billDayArg reads a bill day: nil or 0 = none (stored null), 1–31 = the
+// day; anything else is refused.
+func billDayArg(v *int) (any, bool) {
+	if v == nil || *v == 0 {
+		return nil, true
+	}
+	if *v < 1 || *v > 31 {
+		return nil, false
+	}
+	return *v, true
 }
 
 func deleteBiller(deps Deps) http.HandlerFunc {
@@ -614,7 +650,9 @@ func markBillerAlertSeen(deps Deps) http.HandlerFunc {
 //  2. from 9 am, raises an "upcoming" alert alert_days before a payment's
 //     due date (0 = the morning of the due day);
 //  3. at 8 pm on a due day (or later, inside the cycle's window) with
-//     nothing paid for it, nudges once: Home Contrib isn't recorded yet.
+//     nothing paid for it, nudges once: Home Contrib isn't recorded yet;
+//  4. from 9 am on a varying bill's bill day, says once that its bill is
+//     out (alert kind bill_out), while that bill is unpaid.
 //
 // Idempotent: alerts are unique on (biller_id, kind, due_date) and payments
 // on (biller_id, due_date).
@@ -625,7 +663,8 @@ func ProcessBillerCron(ctx context.Context, deps Deps) (autoPosted int, upcoming
 	rows, err := d.QueryContext(ctx, `SELECT b.id, b.user_id, b.name, b.amount, b.frequency, b.next_due_date::text,
 		COALESCE(b.anchor_day, EXTRACT(DAY FROM b.next_due_date)::INTEGER),
 		b.account_id, b.auto_renew, b.remind_task, b.alert_days, b.income,
-		COALESCE(u.timezone,''), b.created_at
+		COALESCE(u.timezone,''), b.created_at, b.kind, COALESCE(b.bill_day, 0),
+		COALESCE((SELECT p.amount FROM fin_biller_payments p WHERE p.biller_id = b.id ORDER BY p.paid_date DESC, p.id DESC LIMIT 1), 0)
 		FROM fin_billers b
 		JOIN users u ON u.id = b.user_id
 		WHERE b.archived = FALSE AND u.deleted_at IS NULL`)
@@ -647,12 +686,16 @@ func ProcessBillerCron(ctx context.Context, deps Deps) (autoPosted int, upcoming
 		anchorDay           int
 		timezone            string
 		created             time.Time
+		kind                string
+		billDay             int
+		lastAmount          float64
 	}
 	var bills []bill
 	for rows.Next() {
 		var b bill
 		if err := rows.Scan(&b.id, &b.userID, &b.name, &b.amount, &b.freq, &b.dueDate, &b.anchorDay,
-			&b.accountID, &b.autoRenew, &b.remindTask, &b.alertDays, &b.income, &b.timezone, &b.created); err != nil {
+			&b.accountID, &b.autoRenew, &b.remindTask, &b.alertDays, &b.income, &b.timezone, &b.created,
+			&b.kind, &b.billDay, &b.lastAmount); err != nil {
 			return 0, 0, fmt.Errorf("scan biller cron row: %w", err)
 		}
 		bills = append(bills, b)
@@ -742,11 +785,30 @@ func ProcessBillerCron(ctx context.Context, deps Deps) (autoPosted int, upcoming
 			}
 		}
 
-		// 2) Upcoming: due within alert_days, from 9 am (the first sweep after
-		// midnight would wake the owner). Money expected in needs no warning.
+		// From 9 am (the first sweep after midnight would wake the owner);
+		// money expected in needs no warning.
 		if b.income || local.Hour() < 9 {
 			continue
 		}
+
+		// 4) A varying bill's bill day: once, "MSEDCL Electricity bill is
+		// out", while that bill is unpaid (paying moves next_due_date on).
+		if bd := db.RecurringBillDay(b.kind, b.income, b.freq, b.billDay); bd > 0 {
+			if billDate := db.RecurringBillDate(due, bd); !todayT.Before(billDate) && !todayT.After(due) {
+				res, err := d.ExecContext(ctx, `INSERT INTO fin_biller_alerts (user_id, biller_id, kind, due_date)
+					VALUES ($1,$2,'bill_out',$3) ON CONFLICT DO NOTHING`, b.userID, b.id, due.Format("2006-01-02"))
+				if err != nil {
+					jobErrors = append(jobErrors, fmt.Errorf("record biller %d bill-out alert: %w", b.id, err))
+					continue
+				}
+				if n, _ := res.RowsAffected(); n == 1 {
+					notifyPush(ctx, deps, b.userID, billOutNotice(b.name, b.amount, b.lastAmount, due))
+					upcomingNoticed++
+				}
+			}
+		}
+
+		// 2) Upcoming: due within alert_days.
 		gap := int(due.Sub(todayT).Hours() / 24)
 		if gap >= 0 && gap <= b.alertDays {
 			if b.remindTask {
@@ -780,12 +842,18 @@ func ProcessBillerCron(ctx context.Context, deps Deps) (autoPosted int, upcoming
 					} else if gap > 1 {
 						when = fmt.Sprintf("in %d days", gap)
 					}
-					notifyPush(ctx, deps, b.userID, push.Notification{
+					n := push.Notification{
 						Type:  push.TypeBillDue,
 						Title: "Bill due " + when,
 						Body:  fmt.Sprintf("%s · ₹%s due %s", b.name, formatINR(b.amount), due.Format("Jan 2")),
 						Route: "/finance/billers",
-					})
+					}
+					// A fixed item is never sent a bill: "ChatGPT Plus tomorrow".
+					if b.kind == "subscription" {
+						n.Title = b.name + " " + when
+						n.Body = fmt.Sprintf("₹%s on %s", formatINR(b.amount), due.Format("2 Jan"))
+					}
+					notifyPush(ctx, deps, b.userID, n)
 					upcomingNoticed++
 				}
 			}
@@ -800,6 +868,20 @@ func ProcessBillerCron(ctx context.Context, deps Deps) (autoPosted int, upcoming
 }
 
 // recurringNudge words the 8 pm nudge for a cycle with nothing recorded.
+// billOutNotice: a varying bill's bill has come. The amount is a guess (the
+// last payment, else the item's estimate), so "About".
+func billOutNotice(name string, estimate, last float64, due time.Time) push.Notification {
+	amt := last
+	if amt <= 0 {
+		amt = estimate
+	}
+	body := "Due " + due.Format("2 Jan")
+	if amt > 0 {
+		body = fmt.Sprintf("About ₹%s, due %s", formatINR(amt), due.Format("2 Jan"))
+	}
+	return push.Notification{Type: push.TypeBillDue, Title: name + " bill is out", Body: body, Route: "/finance/billers"}
+}
+
 func recurringNudge(name string, amount float64, income bool, cycle, today time.Time) push.Notification {
 	when := "was due today"
 	if today.After(cycle) {

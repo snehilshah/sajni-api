@@ -20,12 +20,6 @@ import (
 // marks money expected in (Salary). The API, its cron and the AI tools all
 // pay through PayRecurring.
 
-// RecurringBefore: an item reads "Due" from this many days before its next
-// due date; until then it reads "Paid" (its last cycle is done) or
-// "Upcoming". (Which cycle a payment pays is RecurringCycleOn's, from the
-// due dates alone.)
-const RecurringBefore = 3
-
 // RecurringFrequencies are the repeat choices, in the order clients list them.
 var RecurringFrequencies = []string{"weekly", "fortnightly", "monthly", "bimonthly", "quarterly", "yearly"}
 
@@ -454,24 +448,54 @@ func nullInt(v sql.NullInt64) any {
 	return nil
 }
 
-// RecurringState says how an item's row reads: "paid" (the cycle before next
-// is paid and next's window hasn't opened; date = when it was paid),
-// "not_recorded" (next is past, or it's its day after 8 pm; date = next),
-// "due" (next is RecurringBefore days away or less; date = next) or
-// "upcoming" (further off with no cycle recorded: Mahanagar Gas paid before
-// it was an item; date = next). lastDue/lastPaid are the newest payment's
-// dates ("" = none); now is the user's local time.
-func RecurringState(next time.Time, lastDue, lastPaid string, now time.Time) (string, string) {
+// RecurringBillDay is the bill day that applies to an item: only a varying
+// bill paid out, repeating monthly or less often, has one (0 = none).
+func RecurringBillDay(kind string, income bool, freq string, billDay int) int {
+	if kind != "bill" || income || freq == "weekly" || freq == "fortnightly" || billDay < 1 || billDay > 31 {
+		return 0
+	}
+	return billDay
+}
+
+// RecurringBillDate is the day the bill due on next comes: billDay in next's
+// month, or the month before when billDay is later in the month than next
+// (a bill on the 26th, due the 16th: the 16 Jan bill comes 26 Dec); clamped
+// to the month's last day.
+func RecurringBillDate(next time.Time, billDay int) time.Time {
+	m := time.Date(next.Year(), next.Month(), 1, 0, 0, 0, 0, next.Location())
+	if billDay > next.Day() {
+		m = m.AddDate(0, -1, 0)
+	}
+	last := time.Date(m.Year(), m.Month()+1, 0, 0, 0, 0, 0, m.Location()).Day()
+	return time.Date(m.Year(), m.Month(), min(billDay, last), 0, 0, 0, 0, m.Location())
+}
+
+// RecurringState says how an item's row reads, and the date it's about:
+//   - "not_recorded": next is past, or it's its day after 8 pm (date = next);
+//   - "paid": the last cycle is recorded and its due date (or the day it was
+//     paid, if later) hasn't passed (date = when it was paid);
+//   - "awaiting_bill": a varying bill whose bill hasn't come (date = the
+//     bill day, RecurringBillDate);
+//   - "due": its bill has come (date = next);
+//   - "upcoming": nothing is owed yet: a fixed item, money expected in, or a
+//     bill with no bill day (date = next). Only a bill that has come is due.
+//
+// lastDue/lastPaid are the newest payment's dates ("" = none); billDay is
+// RecurringBillDay's; now is the user's local time.
+func RecurringState(next time.Time, lastDue, lastPaid string, now time.Time, billDay int) (string, string) {
 	today, _ := time.Parse("2006-01-02", now.Format("2006-01-02"))
-	nextS := next.Format("2006-01-02")
+	nextS, todayS := next.Format("2006-01-02"), today.Format("2006-01-02")
 	if today.After(next) || (today.Equal(next) && now.Hour() >= 20) {
 		return "not_recorded", nextS
 	}
-	if !today.Before(next.AddDate(0, 0, -RecurringBefore)) {
-		return "due", nextS
-	}
-	if lastDue != "" && lastDue < nextS {
+	if lastDue != "" && lastDue < nextS && (todayS <= lastDue || todayS <= lastPaid) {
 		return "paid", lastPaid
+	}
+	if billDay > 0 {
+		if bd := RecurringBillDate(next, billDay); today.Before(bd) {
+			return "awaiting_bill", bd.Format("2006-01-02")
+		}
+		return "due", nextS
 	}
 	return "upcoming", nextS
 }

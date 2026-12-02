@@ -16,7 +16,7 @@ import (
 func listBillersTool(ctx context.Context, d *db.DB, uid string, args map[string]any) (any, map[string]any, error) {
 	includeArchived := argBool(args, "include_archived", false)
 	q := `SELECT b.id, b.name, b.kind, b.amount, b.frequency, b.next_due_date::text,
-		a.name, b.auto_renew, b.alert_days, b.income,
+		a.name, b.auto_renew, b.alert_days, b.income, COALESCE(b.bill_day, 0),
 		(SELECT MAX(paid_date)::text FROM fin_biller_payments p WHERE p.biller_id = b.id),
 		COALESCE((SELECT MAX(due_date)::text FROM fin_biller_payments p WHERE p.biller_id = b.id), ''),
 		(SELECT id FROM fin_biller_payments p WHERE p.biller_id = b.id ORDER BY due_date DESC LIMIT 1)
@@ -40,8 +40,8 @@ func listBillersTool(ctx context.Context, d *db.DB, uid string, args map[string]
 		var account, lastPaid sql.NullString
 		var lastPayment sql.NullInt64
 		var autoRenew, income bool
-		var alertDays int
-		if err := rows.Scan(&id, &name, &kind, &amount, &freq, &due, &account, &autoRenew, &alertDays, &income, &lastPaid, &lastDue, &lastPayment); err != nil {
+		var alertDays, billDay int
+		if err := rows.Scan(&id, &name, &kind, &amount, &freq, &due, &account, &autoRenew, &alertDays, &income, &billDay, &lastPaid, &lastDue, &lastPayment); err != nil {
 			return nil, nil, err
 		}
 		row := map[string]any{
@@ -62,7 +62,12 @@ func listBillersTool(ctx context.Context, d *db.DB, uid string, args map[string]
 			row["last_payment_id"] = lastPayment.Int64
 		}
 		next, _ := time.Parse("2006-01-02", due[:10])
-		row["state"], _ = db.RecurringState(next, lastDue, lastPaid.String, now)
+		billDay = db.RecurringBillDay(kind, income, freq, billDay)
+		if billDay > 0 {
+			row["bill_day"] = billDay
+			row["bill_date"] = db.RecurringBillDate(next, billDay).Format("2006-01-02")
+		}
+		row["state"], _ = db.RecurringState(next, lastDue, lastPaid.String, now, billDay)
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
@@ -113,6 +118,13 @@ func createBillerTool(ctx context.Context, d *db.DB, uid string, args map[string
 	}
 	categoryID := argInt(args, "category_id", 0)
 	alertDays := int(argInt(args, "alert_days", 3))
+	var billDayArg any
+	if bd := int(argInt(args, "bill_day", 0)); bd != 0 {
+		if bd < 1 || bd > 31 {
+			return nil, nil, fmt.Errorf("bill_day must be 1–31")
+		}
+		billDayArg = bd
+	}
 
 	var accountArg, categoryArg any
 	if accountID > 0 {
@@ -125,10 +137,10 @@ func createBillerTool(ctx context.Context, d *db.DB, uid string, args map[string
 	var id int64
 	err = d.QueryRowContext(ctx, `INSERT INTO fin_billers
 		(user_id, name, kind, amount, frequency, next_due_date, anchor_day, account_id, category_id,
-		 auto_renew, remind_task, alert_days, notes, income)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
+		 auto_renew, remind_task, alert_days, notes, income, bill_day)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
 		uid, name, kind, amount, freq, due, dueT.Day(), accountArg, categoryArg,
-		autoRenew, argBool(args, "remind_task", false), alertDays, argStr(args, "notes"), argBool(args, "income", false)).Scan(&id)
+		autoRenew, argBool(args, "remind_task", false), alertDays, argStr(args, "notes"), argBool(args, "income", false), billDayArg).Scan(&id)
 	if err != nil {
 		return nil, nil, err
 	}

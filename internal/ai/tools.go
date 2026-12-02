@@ -1170,7 +1170,7 @@ func (s *Service) buildTools() []Tool {
 		},
 		{
 			Name:        "list_billers",
-			Description: "List the user's recurring items (shown as Billers): payments that repeat (Home Contrib, ChatGPT, electricity) and money expected in (income: true, e.g. Salary). kind 'subscription' = a fixed amount, 'bill' = it varies (amount is an estimate). Each has its next due date, account, frequency and whether Sajni posts it by itself (auto_renew); otherwise it waits for the payment, which ticks it when one that fits is recorded. state is 'upcoming' (more than 3 days off, nothing to pay yet), 'due' (3 days or less), 'paid' (this cycle is done) or 'not_recorded' (its day passed with nothing recorded). suggestions lists things paid monthly that aren't items yet (offer to make one; never create without the user). Use for 'what's coming up?' or 'did Home Contrib go?'.",
+			Description: "List the user's recurring items (shown as Billers): payments that repeat (Home Contrib, ChatGPT, electricity) and money expected in (income: true, e.g. Salary). kind 'subscription' = a fixed amount, 'bill' = it varies (amount is an estimate). Each has its next due date, account, frequency and whether Sajni posts it by itself (auto_renew); otherwise it waits for the payment, which ticks it when one that fits is recorded. state is 'upcoming' (nothing owed yet: a fixed item, income, or a bill with no bill_day), 'awaiting_bill' (a varying bill whose bill hasn't come; it comes on bill_date), 'due' (the bill has come), 'paid' (this cycle is done and its due date hasn't passed) or 'not_recorded' (its day passed with nothing recorded). suggestions lists things paid monthly that aren't items yet (offer to make one; never create without the user). Use for 'what's coming up?' or 'did Home Contrib go?'.",
 			Schema: obj(map[string]*genai.Schema{
 				"include_archived": boolean("Include archived rows."),
 			}),
@@ -1205,6 +1205,7 @@ func (s *Service) buildTools() []Tool {
 				"auto_renew":    boolean("Sajni posts it itself on each due date. Off by default."),
 				"remind_task":   boolean("If true (and not auto_renew), a 'Pay {name}' task is made each cycle."),
 				"alert_days":    intg("Days before the due date to alert (default 3)."),
+				"bill_day":      intg("For kind 'bill' paid out monthly or less often: the day of the month its bill comes (1–31; later than the due day = the month before). From then it reads due and the user is notified; omit if unknown."),
 				"notes":         str("Optional."),
 			}, "name"),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
