@@ -956,7 +956,7 @@ func ProcessBillerCron(ctx context.Context, deps Deps) (autoPosted int, upcoming
 					n := push.Notification{
 						Type:  push.TypeBillDue,
 						Title: "Bill due " + when,
-						Body:  fmt.Sprintf("%s · ₹%s due %s", b.name, formatINR(b.amount), due.Format("Jan 2")),
+						Body:  fmt.Sprintf("%s, ₹%s due %s", b.name, formatINR(b.amount), due.Format("Jan 2")),
 						Route: "/finance/billers",
 					}
 					// A fixed item is never sent a bill: "ChatGPT Plus tomorrow".

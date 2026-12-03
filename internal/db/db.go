@@ -1300,7 +1300,7 @@ func (d *DB) ensureSchema() error {
 	-- ─── Finance: payee → a person in People ──────────────────────────
 	-- The bank's name for someone the owner lends to ("Ronak Arvind Shah" is
 	-- Papa). Learned when a captured credit is marked as paid back by them;
-	-- a later credit from that name offers "Paid back · Papa" in one tap.
+	-- a later credit from that name offers "Paid back: Papa" in one tap.
 	CREATE TABLE IF NOT EXISTS fin_payee_people (
 		user_id    UUID        NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		payee      TEXT        NOT NULL,

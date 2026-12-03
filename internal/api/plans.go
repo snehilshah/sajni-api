@@ -229,7 +229,7 @@ func sendPlanAlert(ctx context.Context, deps Deps, id int64) (bool, error) {
 		}
 		rows.Close()
 	}
-	title := name + " · " + at.In(loc).Format("3:04 PM")
+	title := name + ", " + at.In(loc).Format("3:04 PM")
 	body := planAlertBody(lines)
 	route := "/journal?date=" + date
 
@@ -260,7 +260,7 @@ func planAlertBody(lines []string) string {
 	}
 	const show = 3
 	if len(lines) <= show {
-		return strings.Join(lines, " · ")
+		return strings.Join(lines, ", ")
 	}
-	return strings.Join(lines[:show], " · ") + " +" + itoa(len(lines)-show) + " more"
+	return strings.Join(lines[:show], ", ") + " +" + itoa(len(lines)-show) + " more"
 }

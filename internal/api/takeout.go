@@ -131,7 +131,7 @@ func exportMemos(ctx context.Context, zw *zip.Writer, deps Deps, uid string) err
 		}
 		pin := ""
 		if pinned {
-			pin = " · pinned"
+			pin = ", pinned"
 		}
 		fmt.Fprintf(&b, "## %s%s\n\n%s\n\n---\n\n", created.Format(time.RFC3339), pin, content)
 	}

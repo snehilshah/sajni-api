@@ -787,7 +787,7 @@ func listTransactions(deps Deps) http.HandlerFunc {
 			  ls.id, COALESCE(NULLIF(pt.description,''), pl.description),
 			  t.investment_id, inv.name,
 			  ow.id, ow.person, ow.kind, ow.due_date::text,
-			  COALESCE((SELECT string_agg(DISTINCT cp.sender_label, ' · ') FROM fin_captures cp WHERE cp.txn_id = t.id AND cp.sender_label <> ''), '')
+			  COALESCE((SELECT string_agg(DISTINCT cp.sender_label, ', ') FROM fin_captures cp WHERE cp.txn_id = t.id AND cp.sender_label <> ''), '')
 			  FROM fin_transactions t
 			  LEFT JOIN fin_owed ow ON ow.transaction_id = t.id AND ow.user_id = t.user_id
 			  LEFT JOIN fin_investments inv ON inv.id = t.investment_id

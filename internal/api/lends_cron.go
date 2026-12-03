@@ -71,7 +71,7 @@ func ProcessLendReminders(ctx context.Context, deps Deps) (int, error) {
 }
 
 func notifyLendDue(ctx context.Context, deps Deps, uid, borrower, dueDate string, outstanding float64) {
-	body := fmt.Sprintf("₹%.2f remains outstanding · due %s", outstanding, dueDate)
+	body := fmt.Sprintf("₹%.2f remains outstanding, due %s", outstanding, dueDate)
 	pushed := notifyPush(ctx, deps, uid, push.Notification{
 		Type: push.TypeLendDue, Title: "Repayment due from " + borrower,
 		Body: body, Route: "/finance/lends",

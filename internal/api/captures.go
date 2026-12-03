@@ -179,7 +179,7 @@ func textMentionsAmount(text string, amount float64) bool {
 func moneyLabel(amount float64, desc string) string {
 	l := "₹" + formatINR(amount)
 	if desc = strings.TrimSpace(desc); desc != "" {
-		l += " · " + desc
+		l += ", " + desc
 	}
 	return l
 }

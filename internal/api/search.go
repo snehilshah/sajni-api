@@ -75,7 +75,7 @@ func search(deps Deps) http.HandlerFunc {
 					if title == "" {
 						return SearchHit{}, false
 					}
-					return SearchHit{Type: "task", ID: id, Title: title, Subtitle: priority + " · " + status, Route: "/tasks"}, true
+					return SearchHit{Type: "task", ID: id, Title: title, Subtitle: priority + ", " + status, Route: "/tasks"}, true
 				})
 		}
 
@@ -187,7 +187,7 @@ func search(deps Deps) http.HandlerFunc {
 					if title == "" {
 						return SearchHit{}, false
 					}
-					return SearchHit{Type: "media", ID: id, Title: title, Subtitle: mtype + " · " + status, Route: "/media"}, true
+					return SearchHit{Type: "media", ID: id, Title: title, Subtitle: mtype + ", " + status, Route: "/media"}, true
 				})
 		}
 
@@ -245,7 +245,7 @@ func search(deps Deps) http.HandlerFunc {
 					}
 					sub := atype
 					if inst != "" {
-						sub = atype + " · " + inst
+						sub = atype + ", " + inst
 					}
 					return SearchHit{Type: "account", ID: id, Title: name, Subtitle: sub, Route: "/finance/accounts"}, true
 				})
@@ -268,9 +268,9 @@ func search(deps Deps) http.HandlerFunc {
 					}
 					title := desc
 					if title == "" {
-						title = ttype + " · " + amount
+						title = ttype + ", " + amount
 					}
-					return SearchHit{Type: "transaction", ID: id, Title: title, Subtitle: account + " · " + date, Route: "/finance/transactions"}, true
+					return SearchHit{Type: "transaction", ID: id, Title: title, Subtitle: account + ", " + date, Route: "/finance/transactions"}, true
 				})
 		}
 

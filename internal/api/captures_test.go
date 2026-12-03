@@ -157,7 +157,7 @@ func TestCaptureMemory(t *testing.T) {
 	found := false
 	for _, tx := range list {
 		found = found || tx.Amount == 1322
-		if tx.Amount == 1322 && tx.SeenVia != "com.google.android.apps.nbu.paisa.user · JX-KOTAKB-S" {
+		if tx.Amount == 1322 && tx.SeenVia != "com.google.android.apps.nbu.paisa.user, JX-KOTAKB-S" {
 			t.Fatalf("seen_via for Alefiya: %q", tx.SeenVia)
 		}
 	}
