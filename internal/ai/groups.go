@@ -96,6 +96,10 @@ var groups = []struct {
 // groupOf is a tool's group; "" means core.
 func groupOf(tool string) string { return toolGroup[tool] }
 
+// GroupOf is a tool's in-app group ("" = core); MCP maps it onto the
+// toolsets a connected app may use.
+func GroupOf(tool string) string { return groupOf(tool) }
+
 // coreFollows: after a core tool, its group stays loaded for the next
 // questions, so "make it 300" after a new transaction can edit or delete it.
 var coreFollows = map[string]string{

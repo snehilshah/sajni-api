@@ -72,6 +72,28 @@ func TestSchemaConversion(t *testing.T) {
 	}
 }
 
+// Every tool an outside app can see belongs to a toolset (or is always on),
+// and every toolset has tools.
+func TestEveryExternalToolHasAToolset(t *testing.T) {
+	svc, _ := ai.NewService(context.Background(), nil, nil, config.AI{GeminiAPIKey: "test", GeminiModel: "m"}, config.Media{}, reminderqueue.Queue{})
+	used := map[string]int{}
+	for _, tool := range svc.ExternalTools() {
+		id, ok := toolsetOf(tool.Name)
+		if !ok {
+			t.Errorf("%s is in no toolset: add it to toolsetOfTool or map its in-app group", tool.Name)
+		}
+		used[id]++
+	}
+	for _, ts := range toolsets {
+		if used[ts.ID] == 0 {
+			t.Errorf("toolset %s has no tools", ts.ID)
+		}
+	}
+	if used[""] > 5 {
+		t.Errorf("%d tools always on; keep that list short", used[""])
+	}
+}
+
 // The whole connection: register, approve, swap the code, call tools,
 // refresh, disconnect. Needs a scratch Postgres:
 // SAJNI_TEST_DATABASE_URL=postgres://… go test ./internal/mcp
@@ -149,6 +171,9 @@ func TestConnectFlow(t *testing.T) {
 	info := decode(do(asUser, httptest.NewRequest("GET", "/api/oauth/request?"+q.Encode(), nil)))
 	if info["client_name"] != "Test GPT" || info["write_requested"] != true || info["connected"] != false {
 		t.Fatalf("consent info %v", info)
+	}
+	if len(info["groups"].([]any)) != len(toolsets) || fmt.Sprint(info["toolsets"]) != "[tasks journal notes habits money]" {
+		t.Fatalf("consent groups %v / %v", info["groups"], info["toolsets"])
 	}
 	// A redirect URI the client didn't register is refused outright.
 	bad := url.Values{}
@@ -325,6 +350,88 @@ func TestConnectFlow(t *testing.T) {
 	// initialize never answers with the handshake-less version.
 	if _, m := rpc(access, `{"jsonrpc":"2.0","id":19,"method":"initialize","params":{"protocolVersion":"2026-07-28"}}`); m["result"].(map[string]any)["protocolVersion"] != "2025-11-25" {
 		t.Fatalf("initialize 2026-07-28 → %v", m)
+	}
+
+	// Groups: an app connected before groups existed sees everything; limit
+	// it to tasks and the money tools disappear and are refused.
+	var grantID string
+	d.QueryRow(`SELECT id FROM mcp_grants WHERE user_id=$1`, uid).Scan(&grantID)
+	patch := func(body string) (int, map[string]any) {
+		w := do(asUser, httptest.NewRequest("PATCH", "/api/connected-apps/"+grantID, strings.NewReader(body)))
+		return w.Code, decode(w)
+	}
+	if !strings.Contains(strings.Join(toolNames(access), ","), "create_transaction") {
+		t.Fatal("NULL toolsets should allow every group")
+	}
+	if code, m := patch(`{"toolsets":["tasks","nope"]}`); code != 400 {
+		t.Fatalf("unknown group accepted: %d %v", code, m)
+	}
+	if code, m := patch(`{"toolsets":["tasks"]}`); code != 200 || fmt.Sprint(m["toolsets"]) != "[tasks]" || m["can_write"] != true {
+		t.Fatalf("patch toolsets %d %v", code, m)
+	}
+	names = strings.Join(toolNames(access), ",")
+	if strings.Contains(names, "create_transaction") || strings.Contains(names, "list_notes") ||
+		!strings.Contains(names, "create_task") || !strings.Contains(names, "fetch") || !strings.Contains(names, "get_current_context") {
+		t.Fatalf("tasks-only tools: %s", names)
+	}
+	_, m = rpc(access, `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"list_finance_transactions","arguments":{}}}`)
+	if res := m["result"].(map[string]any); res["isError"] != true || !strings.Contains(fmt.Sprint(res["content"]), "Money is off for this app") {
+		t.Fatalf("money call with money off: %v", m)
+	}
+	if code, m := patch(`{"can_write":false}`); code != 200 || m["can_write"] != false {
+		t.Fatalf("patch can_write %d %v", code, m)
+	}
+	if strings.Contains(strings.Join(toolNames(access), ","), "create_task") {
+		t.Fatal("write tools listed after can_write off")
+	}
+	patch(`{"can_write":true}`)
+
+	// Activity: changes and refusals, newest first; reads summed up.
+	w = do(asUser, httptest.NewRequest("GET", "/api/connected-apps/"+grantID+"/activity", nil))
+	act := decode(w)
+	items, _ := act["items"].([]any)
+	if w.Code != 200 || len(items) == 0 {
+		t.Fatalf("activity %d %v", w.Code, act)
+	}
+	first := items[0].(map[string]any)
+	if first["tool"] != "list_finance_transactions" || first["outcome"] != "refused" || first["error"] != "Money is off for this app" {
+		t.Fatalf("latest activity %v", first)
+	}
+	var created map[string]any
+	for _, it := range items {
+		if it := it.(map[string]any); it["title"] == "Call the bank" {
+			created = it
+		}
+		if it.(map[string]any)["tool"] == "list_tasks" && it.(map[string]any)["outcome"] == "ok" {
+			t.Fatalf("a read in the changes list: %v", it)
+		}
+	}
+	if created == nil || created["label"] != "Created task" || !strings.HasPrefix(fmt.Sprint(created["route"]), "/tasks") {
+		t.Fatalf("created task row %v", created)
+	}
+	if sum := fmt.Sprint(act["reads_summary"]); !strings.Contains(sum, "tasks") || !strings.HasPrefix(sum, "Also read in the last 7 days:") {
+		t.Fatalf("reads summary %q", sum)
+	}
+	w = do(asUser, httptest.NewRequest("GET", "/api/connected-apps/"+grantID+"/activity?all=1&limit=2", nil))
+	act = decode(w)
+	if len(act["items"].([]any)) != 2 || act["has_more"] != true || act["next_cursor"] == nil {
+		t.Fatalf("activity page %v", act)
+	}
+	w = do(asUser, httptest.NewRequest("GET", "/api/connected-apps/"+grantID+"/activity?all=1&cursor="+act["next_cursor"].(string), nil))
+	if more := decode(w)["items"].([]any); len(more) < 3 {
+		t.Fatalf("next page %v", more)
+	}
+	if w := do(asUser, httptest.NewRequest("GET", "/api/connected-apps/00000000-0000-0000-0000-000000000000/activity", nil)); w.Code != 404 {
+		t.Fatalf("someone else's activity: %d", w.Code)
+	}
+
+	// Approving again with groups chosen stores them.
+	b, _ := json.Marshal(map[string]any{"query": q.Encode(), "allow": true, "write": true, "toolsets": []string{"notes", "habits"}})
+	do(asUser, httptest.NewRequest("POST", "/api/oauth/approve", strings.NewReader(string(b))))
+	var stored []string
+	d.QueryRow(`SELECT toolsets FROM mcp_grants WHERE id=$1`, grantID).Scan(&stored)
+	if fmt.Sprint(stored) != "[notes habits]" {
+		t.Fatalf("approved toolsets %v", stored)
 	}
 
 	// Refresh: new pair; the old refresh token still works briefly.

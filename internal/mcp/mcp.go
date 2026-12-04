@@ -75,6 +75,9 @@ func (s *Server) RegisterUser(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/oauth/request", s.consentInfo)
 	mux.HandleFunc("POST /api/oauth/approve", s.approve)
 	mux.HandleFunc("GET /api/connected-apps", s.listApps)
+	mux.HandleFunc("GET /api/connected-apps/groups", s.listGroups)
+	mux.HandleFunc("PATCH /api/connected-apps/{id}", s.updateApp)
+	mux.HandleFunc("GET /api/connected-apps/{id}/activity", s.appActivity)
 	mux.HandleFunc("DELETE /api/connected-apps/{id}", s.removeApp)
 }
 

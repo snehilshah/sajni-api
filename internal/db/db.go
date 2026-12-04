@@ -204,10 +204,15 @@ func (d *DB) ensureSchema() error {
 		user_id      UUID         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		client_id    TEXT         NOT NULL REFERENCES mcp_clients(id) ON DELETE CASCADE,
 		scope        TEXT         NOT NULL,
+		-- The tool groups the app may use (internal/mcp/toolsets.go);
+		-- NULL = every group (apps connected before groups existed).
+		toolsets     TEXT[],
 		created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
 		last_used_at TIMESTAMPTZ,
 		UNIQUE (user_id, client_id)
 	);
+	-- One-off for prod (Dec 2026); delete once shipped.
+	ALTER TABLE mcp_grants ADD COLUMN IF NOT EXISTS toolsets TEXT[];
 	-- Authorization codes (10 min, single use), access tokens (1 h) and
 	-- refresh tokens (90 days, replaced on each use), stored as SHA-256.
 	-- Deleting the grant signs the app out at once.

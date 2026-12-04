@@ -56,6 +56,7 @@ type caller struct {
 	clientID string
 	client   string // app name, for logs and the activity record
 	write    bool
+	toolsets map[string]bool // nil = every toolset
 }
 
 type rpcMessage struct {
@@ -168,7 +169,7 @@ func (s *Server) serverInfo() map[string]any {
 func (s *Server) toolsFor(who *caller) []map[string]any {
 	list := []map[string]any{}
 	for _, t := range s.toolList() {
-		if who.write || !t.tool.Mutating {
+		if (who.write || !t.tool.Mutating) && who.allows(t.tool.Name) {
 			list = append(list, t.descriptor)
 		}
 	}
@@ -317,6 +318,12 @@ func (s *Server) callTool(ctx context.Context, who *caller, name string, args ma
 		return nil, &rpcError{Code: -32602, Message: "unknown tool: " + name}
 	}
 	writes := entry.tool.Mutating
+	if !who.allows(name) {
+		id, _ := toolsetOf(name)
+		why := toolsetLabel(id) + " is off for this app"
+		s.record(ctx, who, activity{tool: name, writes: writes, outcome: "refused", err: errors.New(why)})
+		return toolText(why+". The user can turn it on in Sajni: Settings, Connected apps.", true), nil
+	}
 	if writes && !who.write {
 		s.record(ctx, who, activity{tool: name, writes: true, outcome: "refused"})
 		return toolText("This connection can only read Sajni. To allow changes, remove Sajni from this app and connect it again with changes allowed.", true), nil
@@ -394,16 +401,17 @@ func (s *Server) authenticate(r *http.Request) (*caller, error) {
 	}
 	var who caller
 	var scope string
+	var sets []string
 	var stale bool
 	err := s.db.QueryRowContext(r.Context(), `
-		SELECT g.id, g.user_id, g.scope, c.id, c.name,
+		SELECT g.id, g.user_id, g.scope, g.toolsets, c.id, c.name,
 		       g.last_used_at IS NULL OR g.last_used_at < NOW() - INTERVAL '5 minutes'
 		FROM mcp_tokens t
 		JOIN mcp_grants g ON g.id = t.grant_id
 		JOIN mcp_clients c ON c.id = g.client_id
 		JOIN users u ON u.id = g.user_id AND u.deleted_at IS NULL
 		WHERE t.token_hash = $1 AND t.kind = 'access' AND t.expires_at > NOW()`, hash(tok)).
-		Scan(&who.grant, &who.uid, &scope, &who.clientID, &who.client, &stale)
+		Scan(&who.grant, &who.uid, &scope, &sets, &who.clientID, &who.client, &stale)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			log.Warn().Err(err).Msg("mcp token lookup")
@@ -411,6 +419,12 @@ func (s *Server) authenticate(r *http.Request) (*caller, error) {
 		return nil, errors.New("invalid token")
 	}
 	who.write = strings.Contains(scope, scopeWrite)
+	if sets != nil {
+		who.toolsets = map[string]bool{}
+		for _, id := range sets {
+			who.toolsets[id] = true
+		}
+	}
 	if stale {
 		s.db.ExecContext(r.Context(), `UPDATE mcp_grants SET last_used_at = NOW() WHERE id = $1`, who.grant)
 	}

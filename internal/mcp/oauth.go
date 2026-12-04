@@ -379,7 +379,14 @@ func (s *Server) consentInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var scope string
-	s.db.QueryRowContext(r.Context(), `SELECT scope FROM mcp_grants WHERE user_id=$1 AND client_id=$2`, uid, req.client.ID).Scan(&scope)
+	var sets []string
+	var setsNull bool
+	s.db.QueryRowContext(r.Context(), `SELECT scope, toolsets, toolsets IS NULL FROM mcp_grants WHERE user_id=$1 AND client_id=$2`,
+		uid, req.client.ID).Scan(&scope, &sets, &setsNull)
+	on := defaultToolsets()
+	if scope != "" {
+		on = grantToolsets(sets, setsNull)
+	}
 	rh := ""
 	if u, err := url.Parse(req.redirectURI); err == nil {
 		rh = u.Host
@@ -391,6 +398,8 @@ func (s *Server) consentInfo(w http.ResponseWriter, r *http.Request) {
 		"write_requested": req.wantsWrite,
 		"connected":       scope != "",
 		"connected_write": strings.Contains(scope, scopeWrite),
+		"groups":          toolsets,
+		"toolsets":        on,
 	})
 }
 
@@ -399,9 +408,10 @@ func (s *Server) approve(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	uid, _ := auth.UserIDFromContext(ctx)
 	var body struct {
-		Query string `json:"query"`
-		Allow bool   `json:"allow"`
-		Write bool   `json:"write"`
+		Query    string    `json:"query"`
+		Allow    bool      `json:"allow"`
+		Write    bool      `json:"write"`
+		Toolsets *[]string `json:"toolsets"` // nil: every group
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
@@ -430,11 +440,20 @@ func (s *Server) approve(w http.ResponseWriter, r *http.Request) {
 	if body.Write && req.wantsWrite {
 		scope += " " + scopeWrite
 	}
+	var sets any // NULL = every group
+	if body.Toolsets != nil {
+		ids, err := parseToolsets(*body.Toolsets)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		sets = ids
+	}
 	var grantID string
 	if err := s.db.QueryRowContext(ctx, `
-		INSERT INTO mcp_grants (id, user_id, client_id, scope) VALUES ($1,$2,$3,$4)
-		ON CONFLICT (user_id, client_id) DO UPDATE SET scope = EXCLUDED.scope
-		RETURNING id`, auth.NewID(), uid, req.client.ID, scope).Scan(&grantID); err != nil {
+		INSERT INTO mcp_grants (id, user_id, client_id, scope, toolsets) VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (user_id, client_id) DO UPDATE SET scope = EXCLUDED.scope, toolsets = EXCLUDED.toolsets
+		RETURNING id`, auth.NewID(), uid, req.client.ID, scope, sets).Scan(&grantID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Couldn't save the connection."})
 		return
 	}
@@ -574,7 +593,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listApps(w http.ResponseWriter, r *http.Request) {
 	uid, _ := auth.UserIDFromContext(r.Context())
 	rows, err := s.db.QueryContext(r.Context(), `
-		SELECT g.id, c.id, c.name, c.redirect_uris, g.scope, g.created_at, g.last_used_at
+		SELECT g.id, c.id, c.name, c.redirect_uris, g.scope, g.toolsets, g.toolsets IS NULL, g.created_at, g.last_used_at
 		FROM mcp_grants g JOIN mcp_clients c ON c.id = g.client_id
 		WHERE g.user_id = $1 ORDER BY g.created_at DESC`, uid)
 	if err != nil {
@@ -589,7 +608,9 @@ func (s *Server) listApps(w http.ResponseWriter, r *http.Request) {
 		var uris []byte
 		var created time.Time
 		var used sql.NullTime
-		if err := rows.Scan(&id, &c.ID, &c.Name, &uris, &scope, &created, &used); err != nil {
+		var sets []string
+		var setsNull bool
+		if err := rows.Scan(&id, &c.ID, &c.Name, &uris, &scope, &sets, &setsNull, &created, &used); err != nil {
 			continue
 		}
 		json.Unmarshal(uris, &c.RedirectURIs)
@@ -598,6 +619,7 @@ func (s *Server) listApps(w http.ResponseWriter, r *http.Request) {
 			"name":       c.Name,
 			"host":       c.host(),
 			"can_write":  strings.Contains(scope, scopeWrite),
+			"toolsets":   grantToolsets(sets, setsNull),
 			"created_at": created,
 		}
 		if used.Valid {
