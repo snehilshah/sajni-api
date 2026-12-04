@@ -1187,17 +1187,24 @@ func pairCardBill(ctx context.Context, tx *sql.Tx, uid, channel, typ string, amo
 	switch {
 	case typ == "income" && card && own:
 		// The bank's debit already a transfer to this card (a learned payee).
+		// Only the card's first word on it files the discount: slice says
+		// so three times (app, SMS, mail), POP's ₹25 is one.
 		var id int64
 		var paid float64
 		var title string
-		err := tx.QueryRowContext(ctx, `SELECT t.id, t.amount, t.description FROM fin_transactions t
+		var confirmed bool
+		err := tx.QueryRowContext(ctx, `SELECT t.id, t.amount, t.description,
+			  EXISTS (SELECT 1 FROM fin_captures c WHERE c.txn_id = t.id AND c.type = 'income')
+			FROM fin_transactions t
 			WHERE t.user_id = $1 AND t.account_id = $2 AND t.type = 'transfer_in' AND `+gapOK+`
 			  AND ABS(EXTRACT(EPOCH FROM (t.txn_at - $4))) <= $5
 			  AND NOT EXISTS (SELECT 1 FROM fin_captures c WHERE c.txn_id = t.id AND c.channel = $6)
-			ORDER BY ABS(EXTRACT(EPOCH FROM (t.txn_at - $4))) LIMIT 1`, uid, acct, amount, at, win, channel).Scan(&id, &paid, &title)
+			ORDER BY ABS(EXTRACT(EPOCH FROM (t.txn_at - $4))) LIMIT 1`, uid, acct, amount, at, win, channel).Scan(&id, &paid, &title, &confirmed)
 		if err == nil {
-			if err := cardDiscount(ctx, tx, uid, acct, amount-paid, at); err != nil {
-				return out, false, err
+			if !confirmed {
+				if err := cardDiscount(ctx, tx, uid, acct, amount-paid, at); err != nil {
+					return out, false, err
+				}
 			}
 			out.Outcome, out.Reason, out.TxnID, out.Label = "absorbed", "The card confirming its bill; the difference is cashback.", id, moneyLabel(paid, title)
 			return out, true, nil
@@ -1226,6 +1233,25 @@ func pairCardBill(ctx context.Context, tx *sql.Tx, uid, channel, typ string, amo
 		out.Outcome, out.Reason, out.TxnID = "created", "The other side of a card bill; the difference is cashback.", newLeg
 		out.Label = moneyLabel(paid, "Transfer to "+accountName(ctx, tx, uid, acct))
 		out.Transfer = accountName(ctx, tx, uid, bank) + " → " + accountName(ctx, tx, uid, acct)
+		return out, true, nil
+	case typ == "expense" && card && own:
+		// A bill-pay app's "your card's bill of ₹16,026.63 is paid" read as
+		// money out of the card, when the card's credit is already here: a
+		// copy of it, not spending (POP, 4 Dec).
+		var id int64
+		var credited float64
+		var title string
+		err := tx.QueryRowContext(ctx, `SELECT t.id, t.amount, t.description FROM fin_transactions t
+			WHERE t.user_id = $1 AND t.account_id = $2
+			  AND ((t.type = 'income' AND ABS(t.amount - $3) < 0.005) OR (t.type = 'transfer_in' AND `+gapOK+`))
+			  AND ABS(EXTRACT(EPOCH FROM (t.txn_at - $4))) <= $5
+			ORDER BY ABS(EXTRACT(EPOCH FROM (t.txn_at - $4))) LIMIT 1`, uid, acct, amount, at, win).Scan(&id, &credited, &title)
+		if errors.Is(err, sql.ErrNoRows) {
+			return out, false, nil
+		} else if err != nil {
+			return out, false, err
+		}
+		out.Outcome, out.Reason, out.TxnID, out.Label = "absorbed", "The card's bill, already added.", id, moneyLabel(credited, title)
 		return out, true, nil
 	case typ == "expense" && !card:
 		// The card's "payment received" already filed as income, a little

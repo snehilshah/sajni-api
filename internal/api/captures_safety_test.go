@@ -178,6 +178,58 @@ func TestCaptureSafety(t *testing.T) {
 		t.Fatalf("card bill, card first: %+v", got)
 	}
 
+	// 4 Dec, the slice bill: ₹16,026.63, POP took ₹25 off, Kotak paid
+	// ₹16,001.63. slice says so three times, POP's notice was read as money
+	// out of the card. One transfer and one ₹25.
+	m = mark()
+	slApp := parse("Repayment successful ✅ Payment of ₹16,026.63 received for the slice credit card",
+		ai.ParsedTxn{Amount: 16026.63, Type: "income", Description: "Slice Credit Card", Date: "2026-12-04", Time: "12:30", AccountHint: "slice", OwnMoney: true})
+	popPaid := parse("Bill payment successful 🎉 Your credit card XXXX-7744 bill of ₹16026.63 is paid successfully. You saved ₹25 using POPcoins! 💳✨",
+		ai.ParsedTxn{Amount: 16026.63, Type: "expense", Description: "Credit Card Bill", Date: "2026-12-04", Time: "12:30", AccountHint: "7744", OwnMoney: true})
+	kotak := parse("₹16,001.63 sent to POPTECH GROWTH Amount debited from XX2851. Check out details.",
+		ai.ParsedTxn{Amount: 16001.63, Type: "expense", Description: "Poptech Growth", Date: "2026-12-04", Time: "12:30", AccountHint: "2851"})
+	slSMS := parse("Repayment of Rs.16,026.63 received for the slice credit card. The amount has been credited to your card account - slice",
+		ai.ParsedTxn{Amount: 16026.63, Type: "income", Description: "Slice", Date: "2026-12-04", Time: "12:30", AccountHint: "slice", OwnMoney: true})
+	slMail := parse("slice Updates Payment received for your slice credit card Hi, We've received your repayment of ₹16,026.63",
+		ai.ParsedTxn{Amount: 16026.63, Type: "income", Description: "Slice", Date: "2026-12-04", Time: "12:30", AccountHint: "slice credit card", OwnMoney: true})
+	post(slApp, "notification", "indwin.c3.shareapp/repayment successful", "2026-12-04T12:30:05+05:30")
+	if c := post(popPaid, "notification", "com.popclub.android/bill payment successful", "2026-12-04T12:30:10+05:30"); c.Outcome != "absorbed" {
+		t.Fatalf("POP's notice after the card's: %+v", c)
+	}
+	post(kotak, "notification", "com.kotak.bank.mobile/sent to poptech growth", "2026-12-04T12:30:20+05:30")
+	post(slSMS, "sms", "JD-SLICEIT-S", "2026-12-04T12:30:30+05:30")
+	post(slMail, "notification", "com.google.android.gm/slice/payment received", "2026-12-04T12:30:40+05:30")
+	want = []row{{"transfer_in", "Transfer to RuPay", 16001.63, rupay}, {"income", "Discount on card bill", 25, rupay}, {"transfer_out", "Transfer to RuPay", 16001.63, salary}}
+	if got := rowsSince(m); len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("slice bill, 4 Dec: %+v", got)
+	}
+
+	// The ICICI bill the same day: the bank first, then POP's notice (read
+	// as money into the card), then ICICI's SMS.
+	m = mark()
+	icDebit := parse("ICICI Bank Acct XX928 debited for Rs 16835.00 on 04-Dec-26; POPTECH GROWTH credited. UPI:633899702327.",
+		ai.ParsedTxn{Amount: 16835, Type: "expense", Description: "Poptech Growth", Date: "2026-12-04", Time: "12:31", AccountHint: "2851", RefID: "633899702327"})
+	popICICI := parse("Bill payment successful 🎉 Your ICICI credit card XXXX-8004 bill of ₹16860 is paid successfully. You saved ₹25 using POPcoins! 💳✨",
+		ai.ParsedTxn{Amount: 16860, Type: "income", Description: "ICICI Credit Card", Date: "2026-12-04", Time: "12:31", AccountHint: "8004", OwnMoney: true})
+	icSMS := parse("Payment of Rs 16,860.00 has been received on your ICICI Bank Credit Card XX8004 through Bharat Bill Payment System on 04-DEC-26.",
+		ai.ParsedTxn{Amount: 16860, Type: "income", Description: "ICICI Bank", Date: "2026-12-04", Time: "13:09", AccountHint: "8004", OwnMoney: true})
+	post(icDebit, "sms", "JD-ICICIB-S", "2026-12-04T12:31:05+05:30")
+	if c := post(popICICI, "notification", "com.popclub.android/bill payment successful", "2026-12-04T12:31:10+05:30"); c.Transfer != "Salary → Amazon Pay CC" {
+		t.Fatalf("POP's notice after the bank: %+v", c)
+	}
+	if c := post(icSMS, "sms", "JD-ICICIB-S", "2026-12-04T13:09:05+05:30"); c.Outcome != "absorbed" {
+		t.Fatalf("ICICI's SMS last: %+v", c)
+	}
+	var disc25 int
+	for _, r := range rowsSince(m) {
+		if r.title == "Discount on card bill" {
+			disc25++
+		}
+	}
+	if got := rowsSince(m); len(got) != 3 || disc25 != 1 {
+		t.Fatalf("ICICI bill, 4 Dec: %+v", got)
+	}
+
 	// The RD matures on Saturday 12 Dec; the bank credits it on Monday evening.
 	var rd int64
 	d.QueryRow(`INSERT INTO fin_investments (user_id, name, type, account_id, invested_amount, current_value, maturity_date)

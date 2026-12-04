@@ -1062,6 +1062,7 @@ Reply with ONLY a JSON object — no markdown, no prose:
 Rules:
 - amount: the transaction amount as a positive number (no currency symbol, no commas).
 - type: "expense" if money left the user (debited/spent/paid/sent), "income" if received (credited/received).
+- A credit card's bill being paid is money INTO that card: "income", account_hint the card, whoever reports it (the card, the bank, or a bill-pay app: "Your credit card XXXX-7744 bill of ₹16026.63 is paid successfully" → income 16026.63, hint "7744"). Only the bank's own debit message ("Sent Rs.16001.63 from Kotak Bank A/c X2851") is an expense, on the bank account.
 - description: a SHORT, clean merchant / counterparty name only — e.g. "Swiggy", "Amazon", "Kotak ATM", "Rahul Sharma". Title-case it. NOT the whole SMS, no amounts, no reference numbers. Empty string if truly unknown.
 - note: any extra useful context worth keeping — UPI ref no., card last-4 phrasing, "to/from", purpose — kept to one short line. Empty string if nothing useful.
 - date: the transaction date as YYYY-MM-DD. If the message has no date, use today's date provided below.
