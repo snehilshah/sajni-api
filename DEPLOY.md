@@ -395,6 +395,23 @@ gcloud logging read 'resource.labels.service_name="sajni-api" AND jsonPayload.me
   --freshness=1d --format='table(timestamp, jsonPayload.client, jsonPayload.tool, jsonPayload.ok, jsonPayload.ms)'
 ```
 
+**Activity record** (table `mcp_calls`, a year, kept after the app is
+removed): every tool call with the app's name, the tool, `outcome`
+(`ok | error | refused | repeated`), time and size, and for a change what it
+changed (`kind`, `item`, `title`, `route`). No arguments or results.
+
+```sh
+echo "SELECT at, app, tool, outcome, title FROM mcp_calls WHERE user_id='<uid>' AND writes ORDER BY at DESC LIMIT 30;" | finance/work/q
+echo "SELECT app, tool, count(*), sum(result_bytes) AS bytes FROM mcp_calls WHERE at > now()-interval '30 days' GROUP BY 1,2 ORDER BY 3 DESC;" | finance/work/q
+```
+
+**Protocol:** 2026-07-28 (no handshake: `server/discover`, the version and
+client capabilities in each request's `_meta`, `MCP-Protocol-Version`,
+`Mcp-Method` and `Mcp-Name` headers checked against the body, `resultType`
+on every result) side by side with the `initialize` versions 2025-11-25 back
+to 2024-11-05. A refused 2026-07-28 request logs `mcp request refused` with
+the reason.
+
 ---
 
 ## Local dev

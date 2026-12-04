@@ -45,7 +45,8 @@ var toolGroup = map[string]string{
 	"list_media": "library", "media_taste": "library", "tmdb_search": "library", "list_bookmarks": "library",
 	"create_bookmark": "library", "update_bookmark": "library",
 	// notes
-	"create_note": "notes", "create_folder": "notes", "pin_note": "notes", "pin_folder": "notes",
+	"list_notes": "notes", "create_note": "notes", "update_note": "notes", "append_to_note": "notes",
+	"create_folder": "notes", "pin_note": "notes", "pin_folder": "notes",
 	"time_travel": "notes", "list_insights": "notes",
 	// habits
 	"create_habit": "habits",
@@ -80,7 +81,7 @@ var groups = []struct {
 		regexp.MustCompile(`(?i)\b(invest|investment|investments|sip|rd|fd|ppf|nps|mf|deposit|mutual|stock|stocks|share|shares|redeem|redeemed|maturity|matures|matured)`)},
 	{"library", "movies, shows, books (list, taste, TMDB) and saved bookmarks",
 		regexp.MustCompile(`(?i)\b(movie|movies|film|films|shows|series|tv|book|books|novel|watch|watched|watching|bookmark|bookmarks|article|articles|read later|video|videos|site|link|recommend|tmdb|anime)`)},
-	{"notes", "new notes and folders, pins, time travel (what you wrote on a past day), insights",
+	{"notes", "list, create, edit, move and add to notes; folders, pins, time travel (what you wrote on a past day), insights",
 		regexp.MustCompile(`(?i)\b(note|notes|folder|pin|pinned|unpin|last year|on this day|time travel|insight|insights|pattern|patterns)`)},
 	{"habits", "create habits",
 		regexp.MustCompile(`(?i)\b(habit|habits|streak|routine)`)},

@@ -221,6 +221,34 @@ func (d *DB) ensureSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_mcp_tokens_grant ON mcp_tokens(grant_id);
 	CREATE INDEX IF NOT EXISTS idx_mcp_tokens_expiry ON mcp_tokens(expires_at);
+	-- What each connected app did: one row per tool call, kept a year
+	-- (the quarter-hour sweep), so Settings can show it and a change can be traced
+	-- to the app that made it. grant_id goes NULL when the app is removed;
+	-- app keeps the name it had. outcome: ok | error | refused (a read-only
+	-- connection asked to change something) | repeated (a resend answered
+	-- from the first call). kind, item, title and route are what a write
+	-- changed (its meta); arguments and results aren't stored.
+	CREATE TABLE IF NOT EXISTS mcp_calls (
+		id           BIGSERIAL    PRIMARY KEY,
+		user_id      UUID         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		grant_id     UUID         REFERENCES mcp_grants(id) ON DELETE SET NULL,
+		client_id    TEXT         NOT NULL,
+		app          TEXT         NOT NULL,
+		at           TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+		tool         TEXT         NOT NULL,
+		writes       BOOLEAN      NOT NULL,
+		outcome      TEXT         NOT NULL,
+		error        TEXT,
+		ms           INT          NOT NULL DEFAULT 0,
+		result_bytes INT          NOT NULL DEFAULT 0,
+		kind         TEXT,
+		item         TEXT,
+		title        TEXT,
+		route        TEXT
+	);
+	CREATE INDEX IF NOT EXISTS idx_mcp_calls_user ON mcp_calls(user_id, at DESC);
+	CREATE INDEX IF NOT EXISTS idx_mcp_calls_grant ON mcp_calls(grant_id, at DESC);
+	CREATE INDEX IF NOT EXISTS idx_mcp_calls_at ON mcp_calls(at);
 
 	-- ─── Content (BIGSERIAL row PK; user_id is UUID) ──────────────────
 	CREATE TABLE IF NOT EXISTS memos (

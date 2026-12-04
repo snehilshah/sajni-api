@@ -105,6 +105,10 @@ func ProcessScheduledNotifications(ctx context.Context, deps Deps) (map[string]i
 	if _, err := deps.DB.ExecContext(ctx, `DELETE FROM ai_spend WHERE day < CURRENT_DATE - 90`); err != nil {
 		jobErrors = append(jobErrors, err)
 	}
+	// Connected apps' activity record (mcp_calls) is kept a year.
+	if _, err := deps.DB.ExecContext(ctx, `DELETE FROM mcp_calls WHERE at < NOW() - INTERVAL '1 year'`); err != nil {
+		jobErrors = append(jobErrors, err)
+	}
 
 	if id, err := backup.Due(ctx, deps.DB, time.Now()); err != nil {
 		jobErrors = append(jobErrors, err)

@@ -51,14 +51,14 @@ func (s *Service) ExternalTools() []Tool {
 }
 
 // CallTool runs one tool for uid, as the in-app chat does, so widgets and
-// other devices hear about the change.
-func (s *Service) CallTool(ctx context.Context, uid, name string, args map[string]any) (any, error) {
+// other devices hear about the change. meta says what a write changed
+// (kind, id, title, route, label).
+func (s *Service) CallTool(ctx context.Context, uid, name string, args map[string]any) (any, map[string]any, error) {
 	if appOnlyTools[name] {
-		return nil, fmt.Errorf("unknown tool: %s", name)
+		return nil, nil, fmt.Errorf("unknown tool: %s", name)
 	}
 	if args == nil {
 		args = map[string]any{}
 	}
-	data, _, err := s.dispatch(ctx, uid, name, args)
-	return data, err
+	return s.dispatch(ctx, uid, name, args)
 }

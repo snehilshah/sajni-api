@@ -48,7 +48,7 @@ Tool use:
 
 ` + financeRules + `
 
-Boundaries: your tools are what you can do. You can't delete habits, archive accounts, change settings other than themes, or send anything outside the app. State this only if asked.`
+Boundaries: your tools are what you can do. You can't delete habits or notes, archive accounts, change settings other than themes, or send anything outside the app. State this only if asked.`
 
 // agendaRules and financeRules are shared with the MCP instructions.
 const agendaRules = `Agendas & priorities ("what's pending this week", "what should I do tomorrow", "my top priority"):

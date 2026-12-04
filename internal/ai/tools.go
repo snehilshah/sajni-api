@@ -102,6 +102,7 @@ var kindLabels = map[string]string{
 	"capture_tracking":       "Changed capture tracking",
 	"avatar_rerolled":        "New avatar",
 	"folder_created":         "Created folder",
+	"note_appended":          "Added to note",
 }
 
 var kindVerbs = map[string]string{
@@ -1091,7 +1092,7 @@ func (s *Service) buildTools() []Tool {
 				"content":     str("Markdown body."),
 				"folder":      str("Optional. Folder path like 'work/q2'."),
 				"description": str("Optional one-line summary shown on the notes home cards."),
-				"tags":        arrayOf(str(""), "Optional tag list."),
+				"tags":        arrayOf(str(""), "Optional tags; added to the text as #tag."),
 			}, "content"),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return createNoteTool(ctx, d, store, uid, args)
@@ -1587,6 +1588,7 @@ func (s *Service) buildTools() []Tool {
 	tools = append(tools, owedTools(d)...)
 	tools = append(tools, planTools(d, queue)...)
 	tools = append(tools, fetchTool(d, store))
+	tools = append(tools, noteTools(d, store)...)
 	return append(tools, standaloneReminderTools(d, queue)...)
 }
 
@@ -3855,24 +3857,6 @@ func createJournalTool(ctx context.Context, d *db.DB, store storage.Storage, uid
 		map[string]any{"kind": "journal_created", "id": id, "title": date, "route": "/journal?date=" + date}, nil
 }
 
-func normalizeAINoteFolder(p string) string {
-	p = strings.Trim(p, "/")
-	if p == "" {
-		return ""
-	}
-	parts := strings.Split(p, "/")
-	out := make([]string, 0, len(parts))
-	for _, seg := range parts {
-		seg = strings.TrimSpace(seg)
-		if seg == "" || seg == "." || seg == ".." {
-			continue
-		}
-		seg = strings.ReplaceAll(seg, "\\", "_")
-		out = append(out, seg)
-	}
-	return strings.Join(out, "/")
-}
-
 func deriveNoteTitle(content string) string {
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
@@ -3894,8 +3878,20 @@ func createNoteTool(ctx context.Context, d *db.DB, store storage.Storage, uid st
 	if title == "" {
 		title = deriveNoteTitle(content)
 	}
-	folder := normalizeAINoteFolder(argStr(args, "folder"))
+	folder := sharednote.NormalizeFolder(argStr(args, "folder"))
 
+	// Tags live in the text (#tag), as the app keeps them: a tag stored
+	// only in the tags table would vanish at the next save.
+	var tagLine []string
+	for _, tag := range argStrSlice(args, "tags") {
+		tag = strings.Join(strings.Fields(strings.TrimPrefix(strings.TrimSpace(tag), "#")), "-")
+		if tag != "" && !strings.Contains(content, "#"+tag) {
+			tagLine = append(tagLine, "#"+tag)
+		}
+	}
+	if len(tagLine) > 0 {
+		content = strings.TrimRight(content, "\n") + "\n\n" + strings.Join(tagLine, " ") + "\n"
+	}
 	created, err := sharednote.Create(ctx, d, store, sharednote.CreateInput{
 		UserID: uid, Title: title, Content: content, Folder: folder, Description: argStr(args, "description"),
 	})
@@ -3903,15 +3899,12 @@ func createNoteTool(ctx context.Context, d *db.DB, store storage.Storage, uid st
 		return nil, nil, fmt.Errorf("create note: %w", err)
 	}
 	id := created.ID
-	for _, tag := range argStrSlice(args, "tags") {
-		d.ExecContext(ctx, `INSERT INTO tags (user_id, entity_type, entity_id, tag) VALUES ($1,'note',$2,$3)`, uid, id, tag)
-	}
 	return map[string]any{"id": id, "title": title, "folder": folder},
 		map[string]any{"kind": "note_created", "id": id, "title": title, "route": fmt.Sprintf("/notes?id=%d", id)}, nil
 }
 
 func createFolderTool(ctx context.Context, d *db.DB, uid string, args map[string]any) (any, map[string]any, error) {
-	path := normalizeAINoteFolder(argStr(args, "path"))
+	path := sharednote.NormalizeFolder(argStr(args, "path"))
 	if path == "" {
 		return nil, nil, fmt.Errorf("missing path")
 	}
@@ -3946,7 +3939,7 @@ func pinNoteTool(ctx context.Context, d *db.DB, uid string, args map[string]any)
 }
 
 func pinFolderTool(ctx context.Context, d *db.DB, uid string, args map[string]any) (any, map[string]any, error) {
-	path := normalizeAINoteFolder(argStr(args, "path"))
+	path := sharednote.NormalizeFolder(argStr(args, "path"))
 	if path == "" {
 		return nil, nil, fmt.Errorf("missing path")
 	}

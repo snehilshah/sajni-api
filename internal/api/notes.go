@@ -2,7 +2,6 @@ package api
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -25,24 +24,6 @@ func registerNoteRoutes(mux *http.ServeMux, deps Deps) {
 	mux.HandleFunc("POST /api/notes", createNote(deps))
 	mux.HandleFunc("PUT /api/notes/{id}", updateNote(deps))
 	mux.HandleFunc("DELETE /api/notes/{id}", deleteNote(deps))
-}
-
-func normalizeFolder(p string) string {
-	p = strings.Trim(p, "/")
-	if p == "" {
-		return ""
-	}
-	parts := strings.Split(p, "/")
-	out := make([]string, 0, len(parts))
-	for _, seg := range parts {
-		seg = strings.TrimSpace(seg)
-		if seg == "" || seg == "." || seg == ".." {
-			continue
-		}
-		seg = strings.ReplaceAll(seg, "\\", "_")
-		out = append(out, seg)
-	}
-	return strings.Join(out, "/")
 }
 
 func listNotes(deps Deps) http.HandlerFunc {
@@ -68,7 +49,7 @@ func listNotes(deps Deps) http.HandlerFunc {
 		}
 		if folder := queryParam(r, "folder"); folder != "" {
 			clauses = append(clauses, "n.folder = $"+itoa(ph))
-			args = append(args, normalizeFolder(folder))
+			args = append(args, sharednote.NormalizeFolder(folder))
 		}
 
 		q := base + " WHERE " + strings.Join(clauses, " AND ") + " ORDER BY n.pinned DESC, n.updated_at DESC"
@@ -185,7 +166,7 @@ func createNote(deps Deps) http.HandlerFunc {
 			return
 		}
 
-		folder := normalizeFolder(body.Folder)
+		folder := sharednote.NormalizeFolder(body.Folder)
 		created, err := sharednote.Create(r.Context(), d, deps.Storage, sharednote.CreateInput{
 			UserID: uid, Title: body.Title, Content: body.Content, Folder: folder, Description: body.Description,
 		})
@@ -194,8 +175,6 @@ func createNote(deps Deps) http.HandlerFunc {
 			return
 		}
 		id := created.ID
-		syncTags(d, uid, "note", id, body.Content)
-		syncBacklinks(d, uid, "note", id, body.Content)
 		var createdAt, updatedAt string
 		d.QueryRow("SELECT created_at, updated_at FROM notes WHERE id = $1 AND user_id = $2", id, uid).Scan(&createdAt, &updatedAt)
 		writeJSON(w, 201, map[string]any{
@@ -227,49 +206,16 @@ func updateNote(deps Deps) http.HandlerFunc {
 			return
 		}
 
-		var (
-			currentTitle  string
-			currentFolder string
-			blobKey       string
-		)
-		err = d.QueryRow("SELECT title, folder, blob_key FROM notes WHERE id = $1 AND user_id = $2", id, uid).Scan(&currentTitle, &currentFolder, &blobKey)
-		if err != nil {
+		up, err := sharednote.Update(r.Context(), d, deps.Storage, sharednote.UpdateInput{
+			UserID: uid, ID: id, Title: body.Title, Folder: body.Folder, Description: body.Description, Content: body.Content,
+		})
+		if errors.Is(err, sharednote.ErrNotFound) {
 			errJSON(w, 404, "not found")
 			return
 		}
-
-		nextTitle := currentTitle
-		if body.Title != nil {
-			nextTitle = *body.Title
-		}
-		nextFolder := currentFolder
-		if body.Folder != nil {
-			nextFolder = normalizeFolder(*body.Folder)
-		}
-
-		if nextTitle != currentTitle || nextFolder != currentFolder {
-			d.Exec(
-				"UPDATE notes SET title = $1, folder = $2, updated_at = NOW() WHERE id = $3 AND user_id = $4",
-				nextTitle, nextFolder, id, uid,
-			)
-		}
-
-		if body.Content != nil {
-			if blobKey == "" {
-				errJSON(w, 500, "no blob key")
-				return
-			}
-			if err := deps.Storage.Put(r.Context(), blobKey, []byte(*body.Content), "text/markdown"); err != nil {
-				errJSON(w, 500, fmt.Sprintf("store note: %v", err))
-				return
-			}
-			d.Exec("UPDATE notes SET updated_at = NOW() WHERE id = $1 AND user_id = $2", id, uid)
-			syncTags(d, uid, "note", id, *body.Content)
-			syncBacklinks(d, uid, "note", id, *body.Content)
-		}
-
-		if body.Description != nil {
-			d.Exec("UPDATE notes SET description = $1, updated_at = NOW() WHERE id = $2 AND user_id = $3", *body.Description, id, uid)
+		if err != nil {
+			internalError(w, r, "update note", err)
+			return
 		}
 
 		// Pinning is a metadata flip — deliberately does not touch updated_at
@@ -278,11 +224,7 @@ func updateNote(deps Deps) http.HandlerFunc {
 			d.Exec("UPDATE notes SET pinned = $1 WHERE id = $2 AND user_id = $3", *body.Pinned, id, uid)
 		}
 
-		resp := map[string]any{"status": "ok", "folder": nextFolder, "title": nextTitle}
-		var updatedAt string
-		if d.QueryRow("SELECT updated_at FROM notes WHERE id = $1 AND user_id = $2", id, uid).Scan(&updatedAt) == nil {
-			resp["updated_at"] = updatedAt
-		}
+		resp := map[string]any{"status": "ok", "folder": up.Folder, "title": up.Title, "updated_at": up.UpdatedAt}
 		// Tags only change with the content; clients patch them in place.
 		if body.Content != nil {
 			resp["tags"] = noteTags(d, uid, id)
@@ -404,7 +346,7 @@ func pinFolder(deps Deps) http.HandlerFunc {
 			errJSON(w, 400, "invalid json")
 			return
 		}
-		path := normalizeFolder(body.Path)
+		path := sharednote.NormalizeFolder(body.Path)
 		if path == "" {
 			errJSON(w, 400, "empty path")
 			return
@@ -433,7 +375,7 @@ func createFolder(deps Deps) http.HandlerFunc {
 			errJSON(w, 400, "invalid json")
 			return
 		}
-		path := normalizeFolder(body.Path)
+		path := sharednote.NormalizeFolder(body.Path)
 		if path == "" {
 			errJSON(w, 400, "empty path")
 			return
@@ -454,7 +396,7 @@ func deleteFolder(deps Deps) http.HandlerFunc {
 			errJSON(w, 400, "invalid json")
 			return
 		}
-		path := normalizeFolder(body.Path)
+		path := sharednote.NormalizeFolder(body.Path)
 		if path == "" {
 			errJSON(w, 400, "empty path")
 			return
@@ -550,8 +492,8 @@ func renameFolder(deps Deps) http.HandlerFunc {
 			errJSON(w, 400, "invalid json")
 			return
 		}
-		from := normalizeFolder(body.From)
-		to := normalizeFolder(body.To)
+		from := sharednote.NormalizeFolder(body.From)
+		to := sharednote.NormalizeFolder(body.To)
 		if from == "" || to == "" || from == to {
 			errJSON(w, 400, "invalid path")
 			return

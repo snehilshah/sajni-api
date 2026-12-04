@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -235,6 +236,97 @@ func TestConnectFlow(t *testing.T) {
 		t.Fatal("write tools missing")
 	}
 
+	// Every call is recorded with the app's name; a write with what it changed.
+	_, m = rpc(access, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"create_task","arguments":{"title":"Call the bank"}}}`)
+	if m["result"].(map[string]any)["isError"] == true {
+		t.Fatalf("create_task: %v", m)
+	}
+	type row struct{ app, tool, outcome, kind, title string }
+	var rows []row
+	rs, err := d.Query(`SELECT app, tool, outcome, COALESCE(kind,''), COALESCE(title,'') FROM mcp_calls WHERE user_id=$1 ORDER BY id`, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rs.Next() {
+		var r row
+		rs.Scan(&r.app, &r.tool, &r.outcome, &r.kind, &r.title)
+		rows = append(rows, r)
+	}
+	rs.Close()
+	want := []row{
+		{"Test GPT", "list_tasks", "ok", "", ""},
+		{"Test GPT", "create_task", "refused", "", ""},
+		{"Test GPT", "create_task", "ok", "task_created", "Call the bank"},
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("activity rows %v", rows)
+	}
+	for i := range want {
+		if rows[i] != want[i] {
+			t.Errorf("activity %d = %v, want %v", i, rows[i], want[i])
+		}
+	}
+
+	// 2026-07-28: no handshake; version and capabilities in every
+	// request's _meta, routing headers that match the body.
+	modern := func(method, name, body string, hdr map[string]string) (int, map[string]any) {
+		r := httptest.NewRequest("POST", "/mcp", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+access)
+		r.Header.Set("MCP-Protocol-Version", "2026-07-28")
+		r.Header.Set("Mcp-Method", method)
+		if name != "" {
+			r.Header.Set("Mcp-Name", name)
+		}
+		for k, v := range hdr {
+			r.Header.Set(k, v)
+		}
+		w := do(pub, r)
+		return w.Code, decode(w)
+	}
+	const meta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}`
+	status, m := modern("server/discover", "", `{"jsonrpc":"2.0","id":10,"method":"server/discover","params":{`+meta+`}}`, nil)
+	res, _ := m["result"].(map[string]any)
+	if status != 200 || res["resultType"] != "complete" || res["supportedVersions"].([]any)[0] != "2026-07-28" ||
+		res["instructions"] == nil || res["ttlMs"] == nil || res["cacheScope"] != "public" ||
+		res["_meta"].(map[string]any)["io.modelcontextprotocol/serverInfo"] == nil {
+		t.Fatalf("discover %d %v", status, m)
+	}
+	status, m = modern("tools/list", "", `{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{`+meta+`}}`, nil)
+	res, _ = m["result"].(map[string]any)
+	if status != 200 || res["resultType"] != "complete" || res["cacheScope"] != "private" || len(res["tools"].([]any)) < 20 {
+		t.Fatalf("modern tools/list %d %v", status, m)
+	}
+	status, m = modern("tools/call", "list_tasks", `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"list_tasks","arguments":{},`+meta+`}}`, nil)
+	res, _ = m["result"].(map[string]any)
+	if status != 200 || res["resultType"] != "complete" || !strings.Contains(fmt.Sprint(res["content"]), "Pay rent") {
+		t.Fatalf("modern tools/call %d %v", status, m)
+	}
+	for _, tc := range []struct {
+		what, method, name, body string
+		hdr                      map[string]string
+		status, code             int
+	}{
+		{"name header off", "tools/call", "delete_task", `{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"list_tasks",` + meta + `}}`, nil, 400, -32020},
+		{"method header off", "tools/list", "", `{"jsonrpc":"2.0","id":14,"method":"server/discover","params":{` + meta + `}}`, nil, 400, -32020},
+		{"version header off", "tools/list", "", `{"jsonrpc":"2.0","id":15,"method":"tools/list","params":{` + meta + `}}`, map[string]string{"MCP-Protocol-Version": "2025-11-25"}, 400, -32020},
+		{"unknown version", "tools/list", "", `{"jsonrpc":"2.0","id":16,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2099-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}`, nil, 400, -32022},
+		{"no capabilities", "tools/list", "", `{"jsonrpc":"2.0","id":17,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}`, nil, 400, -32602},
+		{"ping is gone", "ping", "", `{"jsonrpc":"2.0","id":18,"method":"ping","params":{` + meta + `}}`, nil, 404, -32601},
+	} {
+		code, m := modern(tc.method, tc.name, tc.body, tc.hdr)
+		e, _ := m["error"].(map[string]any)
+		if code != tc.status || e == nil || e["code"] != float64(tc.code) {
+			t.Errorf("%s: %d %v, want %d / %d", tc.what, code, m, tc.status, tc.code)
+		}
+		if tc.code == -32022 && fmt.Sprint(e["data"]) != "map[requested:2099-01-01 supported:[2026-07-28 2025-11-25 2025-06-18 2025-03-26 2024-11-05]]" {
+			t.Errorf("unsupported version data %v", e["data"])
+		}
+	}
+	// initialize never answers with the handshake-less version.
+	if _, m := rpc(access, `{"jsonrpc":"2.0","id":19,"method":"initialize","params":{"protocolVersion":"2026-07-28"}}`); m["result"].(map[string]any)["protocolVersion"] != "2025-11-25" {
+		t.Fatalf("initialize 2026-07-28 → %v", m)
+	}
+
 	// Refresh: new pair; the old refresh token still works briefly.
 	refresh := tok["refresh_token"].(string)
 	for range 2 {
@@ -255,5 +347,10 @@ func TestConnectFlow(t *testing.T) {
 	}
 	if code, _ := rpc(access, `{"jsonrpc":"2.0","id":5,"method":"ping"}`); code != 401 {
 		t.Fatalf("token alive after removal: %d", code)
+	}
+	var kept int
+	d.QueryRow(`SELECT COUNT(*) FROM mcp_calls WHERE user_id=$1 AND grant_id IS NULL AND app='Test GPT'`, uid).Scan(&kept)
+	if kept < 3 {
+		t.Fatalf("activity lost with the app: %d rows", kept)
 	}
 }

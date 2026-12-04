@@ -18,16 +18,44 @@ import (
 	"sajni/internal/ai"
 )
 
-// Protocol versions this server speaks, newest first. All the methods used
-// here are the same across them.
-var protocolVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
+// Protocol versions. modernVersion (2026-07-28) has no handshake: every
+// request names its version in _meta and server/discover replaces
+// initialize. The older ones start with initialize; their methods are the
+// same across them. Both kinds are served side by side.
+const modernVersion = "2026-07-28"
+
+var (
+	legacyVersions    = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
+	supportedVersions = append([]string{modernVersion}, legacyVersions...)
+)
+
+// Request and result _meta keys (2026-07-28).
+const (
+	metaVersion    = "io.modelcontextprotocol/protocolVersion"
+	metaClientCaps = "io.modelcontextprotocol/clientCapabilities"
+	metaServerInfo = "io.modelcontextprotocol/serverInfo"
+)
+
+// Error codes (2026-07-28).
+const (
+	codeHeaderMismatch      = -32020
+	codeUnsupportedProtocol = -32022
+)
+
+// How long a client may cache a list (ttlMs). The tool list is per
+// connection (scope, toolsets), so it's never shared across tokens.
+const (
+	discoverTTL  = time.Hour
+	toolsListTTL = 5 * time.Minute
+)
 
 // caller is who an access token belongs to.
 type caller struct {
-	uid    string
-	grant  string
-	client string // app name, for logs
-	write  bool
+	uid      string
+	grant    string
+	clientID string
+	client   string // app name, for logs and the activity record
+	write    bool
 }
 
 type rpcMessage struct {
@@ -40,6 +68,7 @@ type rpcMessage struct {
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
 }
 
 type rpcResponse struct {
@@ -78,7 +107,11 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		msgs = []rpcMessage{m}
 	}
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{-32700, "parse error"}})
+		writeJSON(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error"}})
+		return
+	}
+	if !batch && isModern(msgs[0]) {
+		s.serveModern(w, r, who, msgs[0])
 		return
 	}
 	var out []rpcResponse
@@ -107,40 +140,170 @@ func (s *Server) dispatch(ctx context.Context, who *caller, m rpcMessage) (any, 
 			ProtocolVersion string `json:"protocolVersion"`
 		}
 		json.Unmarshal(m.Params, &p)
-		version := protocolVersions[0]
-		if slices.Contains(protocolVersions, p.ProtocolVersion) {
+		version := legacyVersions[0]
+		if slices.Contains(legacyVersions, p.ProtocolVersion) {
 			version = p.ProtocolVersion
 		}
 		return map[string]any{
 			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "sajni", "title": "Sajni", "version": "1.0.0", "websiteUrl": s.base},
+			"serverInfo":      s.serverInfo(),
 			"instructions":    ai.MCPInstructions,
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
-		list := []map[string]any{}
-		for _, t := range s.toolList() {
-			if who.write || !t.tool.Mutating {
-				list = append(list, t.descriptor)
-			}
-		}
-		return map[string]any{"tools": list}, nil
+		return map[string]any{"tools": s.toolsFor(who)}, nil
 	case "tools/call":
-		var p struct {
-			Name      string         `json:"name"`
-			Arguments map[string]any `json:"arguments"`
-		}
-		if err := json.Unmarshal(m.Params, &p); err != nil {
-			return nil, &rpcError{-32602, "invalid params"}
-		}
-		return s.callTool(ctx, who, p.Name, p.Arguments)
+		return s.toolsCall(ctx, who, m.Params)
 	}
-	return nil, &rpcError{-32601, "method not found: " + m.Method}
+	return nil, &rpcError{Code: -32601, Message: "method not found: " + m.Method}
 }
 
-func (s *Server) callTool(ctx context.Context, who *caller, name string, args map[string]any) (any, *rpcError) {
+func (s *Server) serverInfo() map[string]any {
+	return map[string]any{"name": "sajni", "title": "Sajni", "version": "1.0.0", "websiteUrl": s.base}
+}
+
+// toolsFor is the tool list a connection sees, in registry order.
+func (s *Server) toolsFor(who *caller) []map[string]any {
+	list := []map[string]any{}
+	for _, t := range s.toolList() {
+		if who.write || !t.tool.Mutating {
+			list = append(list, t.descriptor)
+		}
+	}
+	return list
+}
+
+func (s *Server) toolsCall(ctx context.Context, who *caller, params json.RawMessage) (map[string]any, *rpcError) {
+	var p struct {
+		Name      string         `json:"name"`
+		Arguments map[string]any `json:"arguments"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpcError{Code: -32602, Message: "invalid params"}
+	}
+	return s.callTool(ctx, who, p.Name, p.Arguments)
+}
+
+// ---------- 2026-07-28 ----------
+
+// requestMeta is the _meta of a request's params.
+func requestMeta(m rpcMessage) map[string]json.RawMessage {
+	var p struct {
+		Meta map[string]json.RawMessage `json:"_meta"`
+	}
+	json.Unmarshal(m.Params, &p)
+	return p.Meta
+}
+
+// isModern: a 2026-07-28 request names its version in _meta (or is
+// server/discover, which only that version has). Older clients start with
+// initialize and send no version per request.
+func isModern(m rpcMessage) bool {
+	if m.Method == "server/discover" {
+		return true
+	}
+	_, ok := requestMeta(m)[metaVersion]
+	return ok
+}
+
+// serveModern answers one 2026-07-28 request: the version and the
+// required _meta are checked, the Mcp-Method/Mcp-Name/MCP-Protocol-Version
+// headers must match the body, and every result says resultType.
+func (s *Server) serveModern(w http.ResponseWriter, r *http.Request, who *caller, m rpcMessage) {
+	fail := func(status int, e *rpcError) {
+		log.Warn().Str("uid", who.uid).Str("client", who.client).Str("method", m.Method).Int("code", e.Code).
+			Str("reason", e.Message).Msg("mcp request refused")
+		id := m.ID
+		if len(id) == 0 {
+			id = json.RawMessage("null")
+		}
+		writeJSON(w, status, rpcResponse{JSONRPC: "2.0", ID: id, Error: e})
+	}
+	meta := requestMeta(m)
+	var version string
+	json.Unmarshal(meta[metaVersion], &version)
+	if version == "" {
+		fail(http.StatusBadRequest, &rpcError{Code: -32602, Message: "_meta needs " + metaVersion + " and " + metaClientCaps})
+		return
+	}
+	if version != modernVersion {
+		fail(http.StatusBadRequest, &rpcError{Code: codeUnsupportedProtocol, Message: "Unsupported protocol version: " + version,
+			Data: map[string]any{"supported": supportedVersions, "requested": version}})
+		return
+	}
+	var caps map[string]any
+	if json.Unmarshal(meta[metaClientCaps], &caps) != nil || caps == nil {
+		fail(http.StatusBadRequest, &rpcError{Code: -32602, Message: "_meta needs " + metaClientCaps})
+		return
+	}
+	if msg := headerMismatch(r, m, version); msg != "" {
+		fail(http.StatusBadRequest, &rpcError{Code: codeHeaderMismatch, Message: msg})
+		return
+	}
+	if len(m.ID) == 0 || string(m.ID) == "null" {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	var res map[string]any
+	var rerr *rpcError
+	switch m.Method {
+	case "server/discover":
+		res = map[string]any{
+			"supportedVersions": supportedVersions,
+			"capabilities":      map[string]any{"tools": map[string]any{}},
+			"instructions":      ai.MCPInstructions,
+			"ttlMs":             discoverTTL.Milliseconds(),
+			"cacheScope":        "public",
+		}
+	case "tools/list":
+		res = map[string]any{"tools": s.toolsFor(who), "ttlMs": toolsListTTL.Milliseconds(), "cacheScope": "private"}
+	case "tools/call":
+		res, rerr = s.toolsCall(r.Context(), who, m.Params)
+	default:
+		fail(http.StatusNotFound, &rpcError{Code: -32601, Message: "method not found: " + m.Method})
+		return
+	}
+	if rerr != nil {
+		fail(http.StatusBadRequest, rerr)
+		return
+	}
+	res["resultType"] = "complete"
+	res["_meta"] = map[string]any{metaServerInfo: s.serverInfo()}
+	writeJSON(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: m.ID, Result: res})
+}
+
+// headerMismatch checks the routing headers a 2026-07-28 request must
+// carry against its body; "" when they agree.
+func headerMismatch(r *http.Request, m rpcMessage, version string) string {
+	check := func(header, want string) string {
+		got := r.Header.Get(header)
+		if got == want {
+			return ""
+		}
+		if got == "" {
+			return "Header mismatch: " + header + " header is missing (expected '" + want + "')"
+		}
+		return "Header mismatch: " + header + " header value '" + got + "' does not match body value '" + want + "'"
+	}
+	if msg := check("MCP-Protocol-Version", version); msg != "" {
+		return msg
+	}
+	if msg := check("Mcp-Method", m.Method); msg != "" {
+		return msg
+	}
+	if m.Method == "tools/call" {
+		var p struct {
+			Name string `json:"name"`
+		}
+		json.Unmarshal(m.Params, &p)
+		return check("Mcp-Name", p.Name)
+	}
+	return ""
+}
+
+func (s *Server) callTool(ctx context.Context, who *caller, name string, args map[string]any) (map[string]any, *rpcError) {
 	name = ai.ToolName(name)
 	var entry *toolEntry
 	for i, t := range s.toolList() {
@@ -150,35 +313,41 @@ func (s *Server) callTool(ctx context.Context, who *caller, name string, args ma
 		}
 	}
 	if entry == nil {
-		return nil, &rpcError{-32602, "unknown tool: " + name}
+		s.record(ctx, who, activity{tool: name, outcome: "error", err: errors.New("unknown tool")})
+		return nil, &rpcError{Code: -32602, Message: "unknown tool: " + name}
 	}
-	if entry.tool.Mutating && !who.write {
+	writes := entry.tool.Mutating
+	if writes && !who.write {
+		s.record(ctx, who, activity{tool: name, writes: true, outcome: "refused"})
 		return toolText("This connection can only read Sajni. To allow changes, remove Sajni from this app and connect it again with changes allowed.", true), nil
 	}
 	// Apps resend a change when a reply is slow; the same change from the
 	// same user within a short window runs once and both get its answer.
-	if entry.tool.Mutating && addsSomething(name) {
+	if writes && addsSomething(name) {
 		key := dedupeKey(who.uid, name, args)
 		if res, again := s.recent.claim(key); again {
 			log.Info().Str("uid", who.uid).Str("client", who.client).Str("tool", name).Msg("mcp call repeated, not run")
+			s.record(ctx, who, activity{tool: name, writes: true, outcome: "repeated"})
 			return res, nil
 		}
 		var res map[string]any
 		// Deferred, so a panic can't leave identical calls waiting forever.
 		defer func() { s.recent.finish(key, res) }()
-		res, rpcErr := s.runTool(ctx, who, name, args)
-		return res, rpcErr
+		res = s.runTool(ctx, who, name, writes, args)
+		return res, nil
 	}
-	return s.runTool(ctx, who, name, args)
+	return s.runTool(ctx, who, name, writes, args), nil
 }
 
-func (s *Server) runTool(ctx context.Context, who *caller, name string, args map[string]any) (map[string]any, *rpcError) {
+func (s *Server) runTool(ctx context.Context, who *caller, name string, writes bool, args map[string]any) map[string]any {
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	tctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	data, err := s.ai.CallTool(ctx, who.uid, name, args)
+	data, meta, err := s.ai.CallTool(tctx, who.uid, name, args)
+	ms := time.Since(start).Milliseconds()
 	ev := log.Info()
 	var res map[string]any
+	size := 0
 	if err != nil {
 		ev = log.Warn().Err(err)
 		res = toolText("Error: "+err.Error(), true)
@@ -187,12 +356,18 @@ func (s *Server) runTool(ctx context.Context, who *caller, name string, args map
 		if merr != nil {
 			b = []byte(`{"error":"result could not be encoded"}`)
 		}
-		ev = ev.Int("result_bytes", len(b))
+		size = len(b)
+		ev = ev.Int("result_bytes", size)
 		res = toolText(string(b), false)
 	}
 	ev.Str("uid", who.uid).Str("client", who.client).Str("tool", name).Bool("ok", err == nil).
-		Int64("ms", time.Since(start).Milliseconds()).Msg("mcp call")
-	return res, nil
+		Int64("ms", ms).Msg("mcp call")
+	a := activity{tool: name, writes: writes, outcome: "ok", err: err, ms: ms, bytes: size, meta: meta}
+	if err != nil {
+		a.outcome = "error"
+	}
+	s.record(ctx, who, a)
+	return res
 }
 
 func toolText(text string, isError bool) map[string]any {
@@ -221,14 +396,14 @@ func (s *Server) authenticate(r *http.Request) (*caller, error) {
 	var scope string
 	var stale bool
 	err := s.db.QueryRowContext(r.Context(), `
-		SELECT g.id, g.user_id, g.scope, c.name,
+		SELECT g.id, g.user_id, g.scope, c.id, c.name,
 		       g.last_used_at IS NULL OR g.last_used_at < NOW() - INTERVAL '5 minutes'
 		FROM mcp_tokens t
 		JOIN mcp_grants g ON g.id = t.grant_id
 		JOIN mcp_clients c ON c.id = g.client_id
 		JOIN users u ON u.id = g.user_id AND u.deleted_at IS NULL
 		WHERE t.token_hash = $1 AND t.kind = 'access' AND t.expires_at > NOW()`, hash(tok)).
-		Scan(&who.grant, &who.uid, &scope, &who.client, &stale)
+		Scan(&who.grant, &who.uid, &scope, &who.clientID, &who.client, &stale)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			log.Warn().Err(err).Msg("mcp token lookup")
