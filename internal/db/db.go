@@ -211,8 +211,6 @@ func (d *DB) ensureSchema() error {
 		last_used_at TIMESTAMPTZ,
 		UNIQUE (user_id, client_id)
 	);
-	-- One-off for prod (Dec 2026); delete once shipped.
-	ALTER TABLE mcp_grants ADD COLUMN IF NOT EXISTS toolsets TEXT[];
 	-- Authorization codes (10 min, single use), access tokens (1 h) and
 	-- refresh tokens (90 days, replaced on each use), stored as SHA-256.
 	-- Deleting the grant signs the app out at once.
@@ -517,9 +515,6 @@ func (d *DB) ensureSchema() error {
 		created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
-	-- 2026-11: poster colours (prod's media table predates them; drop once shipped).
-	ALTER TABLE media ADD COLUMN IF NOT EXISTS poster_color TEXT NOT NULL DEFAULT '';
-	ALTER TABLE media ADD COLUMN IF NOT EXISTS poster_color_of TEXT NOT NULL DEFAULT '';
 	CREATE INDEX IF NOT EXISTS idx_media_user ON media(user_id);
 	CREATE INDEX IF NOT EXISTS idx_media_collection ON media(user_id, collection_id) WHERE collection_id <> '';
 	CREATE INDEX IF NOT EXISTS idx_media_upcoming_release_all ON media(user_id, release_date)
@@ -854,28 +849,6 @@ func (d *DB) ensureSchema() error {
 		created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 	CREATE INDEX IF NOT EXISTS idx_fin_lend_settlements_borrower ON fin_lend_settlements(user_id, LOWER(BTRIM(borrower)));
-
-	-- One-time prod patch (2026-10 pinned settlements). Delete once shipped.
-	-- Repayments recorded straight against a lend become settlements pinned
-	-- to it; settlements spread oldest-first become "overall" (their derived
-	-- rows go). Blank titles get one, since a title is now required.
-	ALTER TABLE fin_lend_settlements ADD COLUMN IF NOT EXISTS lend_id BIGINT REFERENCES fin_lends(id) ON DELETE SET NULL;
-	INSERT INTO fin_lend_settlements (user_id, borrower, transaction_id, lend_id)
-		SELECT r.user_id, l.borrower, r.transaction_id, r.lend_id FROM fin_lend_repayments r
-		JOIN fin_lends l ON l.id = r.lend_id
-		WHERE NOT EXISTS (SELECT 1 FROM fin_lend_settlements s WHERE s.transaction_id = r.transaction_id)
-		ON CONFLICT (transaction_id) DO NOTHING;
-	DELETE FROM fin_lend_repayments r USING fin_lend_settlements s
-		WHERE s.transaction_id = r.transaction_id AND s.lend_id IS NULL;
-	UPDATE fin_transactions t SET description = COALESCE(
-		(SELECT 'Lent to ' || l.borrower FROM fin_lends l WHERE l.source_transaction_id = t.id),
-		(SELECT 'From ' || s.borrower FROM fin_lend_settlements s WHERE s.transaction_id = t.id),
-		(SELECT c.name FROM fin_categories c WHERE c.id = t.category_id),
-		CASE t.type WHEN 'income' THEN 'Income' WHEN 'refund' THEN 'Refund'
-			WHEN 'transfer_in' THEN 'Transfer' WHEN 'transfer_out' THEN 'Transfer' ELSE 'Expense' END)
-		WHERE BTRIM(t.description) = '';
-	UPDATE fin_lends l SET description = t.description FROM fin_transactions t
-		WHERE t.id = l.source_transaction_id AND BTRIM(l.description) = '';
 
 	-- Where each lend stands. repaid = what its pinned payments cover;
 	-- outstanding = what's left of it, never more than the person's total
