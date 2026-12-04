@@ -3398,8 +3398,8 @@ func resolveParsedTransaction(ctx context.Context, deps Deps, uid string, parsed
 	var catName string
 	if parsed.Amount > 0 && strings.TrimSpace(parsed.Description) != "" {
 		kind := parsed.Type
-		if kind != "income" {
-			kind = "expense"
+		if kind != "income" || parsed.Refund {
+			kind = "expense" // a refund goes back to what was bought
 		}
 		if id, name := lookupMerchantCategory(deps.DB, uid, parsed.Description, kind); id != nil {
 			catID, catName = id, name

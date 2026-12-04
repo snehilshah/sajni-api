@@ -81,6 +81,20 @@ func TestCardCyclesRealCards(t *testing.T) {
 	if b := got[0]; b.Paid != 10000 || b.Left != 8675.50 || b.State != "late" {
 		t.Errorf("part payment: %+v", b)
 	}
+
+	// What really happened: Souled Store refunded ₹2,648.87 on 3 Dec, so
+	// slice asked for ₹16,026.63; Kotak paid ₹16,001.63 and POP took ₹25
+	// off on 4 Dec. The bill stays ₹18,675.50, ₹2,648.87 of it refunded.
+	at := func(d, h, m int) time.Time { return time.Date(2026, 12, d, h, m, 0, 0, loc) }
+	paid := append(append([]cardRow{}, rows["24"]...),
+		cardRow{typ: "refund", amount: 1766.22, at: at(3, 16, 31)},
+		cardRow{typ: "refund", amount: 882.65, at: at(3, 16, 49)},
+		cardRow{typ: "transfer_in", amount: 16001.63, at: at(4, 12, 30)},
+		cardRow{typ: "income", amount: 25, at: at(4, 12, 30)})
+	_, got = cardCycles(-10831.09, paid, 1, 16, at(5, 10, 0))
+	if b := got[0]; b.Amount != 18675.50 || b.Paid != 18675.50 || b.Refunded != 2648.87 || b.State != "paid" || b.PaidOn != "2026-12-04" {
+		t.Errorf("slice Nov, refunds after the bill: %+v", b)
+	}
 }
 
 func TestCardDueFor(t *testing.T) {

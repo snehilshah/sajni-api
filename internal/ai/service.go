@@ -927,6 +927,10 @@ type ParsedTxn struct {
 	// reporting the money. It names the shop well but the account loosely,
 	// so it never makes a row by itself. Auto captures only.
 	Receipt bool `json:"receipt,omitempty"`
+	// Refund: money back for something bought (a shop's refund, a
+	// cancelled order), not income. Its category is the purchase's expense
+	// category. Auto captures only.
+	Refund bool `json:"refund,omitempty"`
 	// Category is the user's category picked in the same call when the
 	// caller passed TxnCategories ("Others" when none fits); "" otherwise.
 	Category string `json:"category,omitempty"`
@@ -972,7 +976,8 @@ func txnSchema(cats *TxnCategories, auto bool) *genai.Schema {
 	if auto {
 		props["own_money"] = &genai.Schema{Type: genai.TypeBoolean}
 		props["receipt"] = &genai.Schema{Type: genai.TypeBoolean}
-		order = append(order, "own_money", "receipt")
+		props["refund"] = &genai.Schema{Type: genai.TypeBoolean}
+		order = append(order, "own_money", "receipt", "refund")
 	}
 	if cats != nil {
 		seen := map[string]bool{"Others": true}
@@ -1057,7 +1062,7 @@ func (s *Service) parseMessage(ctx context.Context, msg, today string, auto bool
 	sys := `You read a single bank / UPI transaction message and extract its fields as JSON.
 
 Reply with ONLY a JSON object — no markdown, no prose:
-{"amount": number, "type": "expense"|"income", "description": string, "note": string, "date": "YYYY-MM-DD", "time": "HH:MM", "account_hint": string, "ref_id": string, "own_money": boolean, "receipt": boolean}
+{"amount": number, "type": "expense"|"income", "description": string, "note": string, "date": "YYYY-MM-DD", "time": "HH:MM", "account_hint": string, "ref_id": string, "own_money": boolean, "receipt": boolean, "refund": boolean}
 
 Rules:
 - amount: the transaction amount as a positive number (no currency symbol, no commas).
@@ -1084,6 +1089,7 @@ Income categories: ` + strings.Join(cats.Income, ", ")
 - A merchant's receipt that splits the total across ways of paying (e.g. "Uber Cash ₹5.54 + Amazon Pay ₹82.13"): amount is only the part that left the user's account, card or wallet (82.13), and account_hint names it ("Amazon Pay"). Store credit, coins and the merchant's own cash are not money that moved.
 - An order confirmation or delivery receipt ("Thank you for ordering", "Your order from X was delivered") that doesn't say which card, account or wallet paid is not a payment report: set amount to 0. The payment itself arrives as its own message.
 - Also return "own_money": true when the money moved between the user's own accounts or wallets: a wallet or balance top-up ("added to your Amazon Pay balance", "Amazon Pay Bala credited"), a UPI Lite load, or money sent to or received from an account in the user's own name, or a credit card bill payment (paying one of the user's cards, or a card saying a payment was received). Otherwise false.
+- Also return "refund": true (with type "income") when a shop or service gives money back for something bought: a refund, a cancelled or returned order, a reversed or failed payment ("Refund of Rs. 1,766.22 from Souled store has been successfully processed to your credit card"). Its category is the expense category of what was bought (Shopping, Food), not an income category. Cashback, rewards and a card's bill payment are not refunds. Otherwise false.
 - Also return "receipt": true when the message is a shop's, app store's or service's own receipt or invoice (Google Play, Uber, Swiggy, an order email), not a bank, card, wallet or UPI app reporting the money. Otherwise false.`
 	}
 

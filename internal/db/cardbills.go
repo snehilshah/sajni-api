@@ -30,6 +30,10 @@ type CardBill struct {
 	DueDate  string  `json:"due_date"`
 	Amount   float64 `json:"amount"`
 	Paid     float64 `json:"paid"`
+	// Refunded: the part of Paid that refunds after the close covered
+	// (Souled Store's ₹2,648.87 on slice's ₹18,675.50 bill); the rest is
+	// what the owner paid (transfers, POP's discount).
+	Refunded float64 `json:"refunded"`
 	Left     float64 `json:"left"`
 	PaidOn   string  `json:"paid_on,omitempty"`
 	// due | paid | late | none (nothing owed) | open (the running cycle)
@@ -255,6 +259,9 @@ func cardCycles(opening float64, txns []cardRow, sd, dd int, now time.Time) (*Ca
 					continue
 				}
 				bill.Paid += take
+				if r.typ == "refund" {
+					bill.Refunded += take
+				}
 				rest[k] -= take
 				if left -= take; left <= 0.005 && bill.PaidOn == "" {
 					bill.PaidOn = day(r.at)
@@ -276,7 +283,7 @@ func cardCycles(opening float64, txns []cardRow, sd, dd int, now time.Time) (*Ca
 				cyc.Other -= rest[k]
 			}
 		}
-		bill.Paid = round2(bill.Paid)
+		bill.Paid, bill.Refunded = round2(bill.Paid), round2(bill.Refunded)
 		bill.Left = round2(math.Max(0, bill.Amount-bill.Paid))
 		switch {
 		case bill.Amount <= 0.005:

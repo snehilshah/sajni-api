@@ -230,6 +230,30 @@ func TestCaptureSafety(t *testing.T) {
 		t.Fatalf("ICICI bill, 4 Dec: %+v", got)
 	}
 
+	// Souled Store's refund to the slice card on 3 Dec: a refund in the
+	// order's category (Shopping, learned from the owner's purchase), not
+	// income; slice's mail of it is a copy.
+	var shopping int64
+	d.QueryRow(`INSERT INTO fin_categories (user_id, name, kind) VALUES ($1,'Shopping','expense') RETURNING id`, uid).Scan(&shopping)
+	d.Exec(`INSERT INTO fin_merchant_categories (user_id, merchant, category_id) VALUES ($1,'souled store',$2)`, uid, shopping)
+	m = mark()
+	refSMS := parse("Refund of Rs. 1,766.22 from Souled store has been successfully processed to your credit card xxxx7744 - slice",
+		ai.ParsedTxn{Amount: 1766.22, Type: "income", Description: "Souled Store", Date: "2026-12-03", Time: "16:31", AccountHint: "7744", Refund: true})
+	refMail := parse("slice Updates Your refund of ₹1,766.22 from Souled Store is on its way to your slice credit card",
+		ai.ParsedTxn{Amount: 1766.22, Type: "income", Description: "Souled Store", Date: "2026-12-03", Time: "16:31", AccountHint: "slice", Refund: true})
+	if c := post(refSMS, "sms", "JD-SLICEIT-S", "2026-12-03T16:31:10+05:30"); c.Outcome != "created" {
+		t.Fatalf("refund: %+v", c)
+	}
+	if c := post(refMail, "notification", "com.google.android.gm/slice/your refund", "2026-12-03T16:32:10+05:30"); c.Outcome != "absorbed" {
+		t.Fatalf("refund's mail: %+v", c)
+	}
+	var refType string
+	var refCat int64
+	d.QueryRow(`SELECT type, COALESCE(category_id,0) FROM fin_transactions WHERE user_id = $1 AND id > $2`, uid, m).Scan(&refType, &refCat)
+	if got := rowsSince(m); len(got) != 1 || refType != "refund" || refCat != shopping || got[0].account != rupay {
+		t.Fatalf("Souled Store refund: %+v %s %d", got, refType, refCat)
+	}
+
 	// The RD matures on Saturday 12 Dec; the bank credits it on Monday evening.
 	var rd int64
 	d.QueryRow(`INSERT INTO fin_investments (user_id, name, type, account_id, invested_amount, current_value, maturity_date)

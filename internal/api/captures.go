@@ -367,6 +367,13 @@ func captureTransaction(deps Deps) http.HandlerFunc {
 			own = true // the card's bill, paid from one of the owner's accounts
 		}
 		catID, _ := fields["category_id"].(*int64)
+		// Money back for something bought (Souled Store's refund to the
+		// card): matched as a credit, filed as a refund in the purchase's
+		// expense category, never income.
+		refund := parsed.Refund && typ == "income"
+		if refund {
+			fields["category_id"], fields["category_name"] = nil, "" // the sheet offers income categories
+		}
 		resp := captureResp{Parsed: fields}
 
 		tx, err := d.BeginTx(ctx, nil)
@@ -634,7 +641,11 @@ func captureTransaction(deps Deps) http.HandlerFunc {
 		desc := strings.TrimSpace(parsed.Description)
 		// The owner's own name for this payee ("Bhola Khan" → "Sewri";
 		// Salman by amount: Office Smoke or Salman's shop).
-		if title, cat, ok := lookupPayeeName(ctx, tx, uid, desc, typ, parsed.Amount); ok {
+		nameKind := typ
+		if refund {
+			nameKind = "expense" // a refund takes the purchase's name and category
+		}
+		if title, cat, ok := lookupPayeeName(ctx, tx, uid, desc, nameKind, parsed.Amount); ok {
 			desc = title
 			if cat != nil {
 				catID = cat
@@ -644,16 +655,24 @@ func captureTransaction(deps Deps) http.HandlerFunc {
 			desc = fallbackTitle(ctx, d, uid, catID, typ)
 		}
 		slateID, _ := resolveSlateID(d, uid, nil)
+		rowType := typ
+		if refund {
+			rowType = "refund"
+		}
 		var id int64
 		if err := tx.QueryRowContext(ctx, `INSERT INTO fin_transactions (user_id, account_id, category_id, type, amount, description, note, txn_at, slate_id)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
-			uid, *acct, catID, typ, parsed.Amount, desc, parsed.Note, txnAt, slateID).Scan(&id); err != nil {
+			uid, *acct, catID, rowType, parsed.Amount, desc, parsed.Note, txnAt, slateID).Scan(&id); err != nil {
 			internalError(w, r, "insert captured transaction", err)
 			return
 		}
 		resp.Outcome, resp.Reason, resp.TxnID, resp.Label = "created", "", id, moneyLabel(parsed.Amount, desc)
 		if b.Force {
 			resp.Reason = "Added anyway."
+		}
+		if refund {
+			finish(resp)
+			return
 		}
 		// A payee the owner turned into a transfer before (their own name
 		// on a Kotak debit = loading UPI Lite).
