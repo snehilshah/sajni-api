@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -366,6 +367,12 @@ func (s *Server) runTool(ctx context.Context, who *caller, name string, writes b
 		size = len(b)
 		ev = ev.Int("result_bytes", size)
 		res = toolText(string(b), false)
+		if outputSchemas[name] != nil {
+			var structured map[string]any
+			if json.Unmarshal(b, &structured) == nil && structured != nil {
+				res["structuredContent"] = structured
+			}
+		}
 	}
 	ev.Str("uid", who.uid).Str("client", who.client).Str("tool", name).Bool("ok", err == nil).
 		Int64("ms", ms).Msg("mcp call")
@@ -466,22 +473,24 @@ func describe(t ai.Tool) map[string]any {
 		scope = scopeWrite
 	}
 	schemes := []map[string]any{{"type": "oauth2", "scopes": []string{scope}}}
-	title := strings.ReplaceAll(t.Name, "_", " ")
-	title = strings.ToUpper(title[:1]) + title[1:]
-	return map[string]any{
-		"name":        t.Name,
-		"title":       title,
-		"description": t.Description,
-		"inputSchema": inputSchema(t.Schema),
-		"annotations": map[string]any{
-			"title":           title,
-			"readOnlyHint":    !t.Mutating,
-			"destructiveHint": t.Mutating && strings.HasPrefix(t.Name, "delete_"),
-			"openWorldHint":   t.Name == "tmdb_search",
-		},
+	title := toolTitles[t.Name]
+	if title == "" {
+		title = strings.ReplaceAll(t.Name, "_", " ")
+		title = strings.ToUpper(title[:1]) + title[1:]
+	}
+	d := map[string]any{
+		"name":            t.Name,
+		"title":           title,
+		"description":     t.Description,
+		"inputSchema":     inputSchema(t.Schema),
+		"annotations":     annotations(t.Name, title, t.Mutating),
 		"securitySchemes": schemes,
 		"_meta":           map[string]any{"securitySchemes": schemes},
 	}
+	if out := outputSchemas[t.Name]; out != nil {
+		d["outputSchema"] = out
+	}
+	return d
 }
 
 // inputSchema turns a Gemini schema into JSON Schema. The top level is
@@ -494,6 +503,15 @@ func inputSchema(sc *genai.Schema) map[string]any {
 	}
 	return out
 }
+
+// A string the description calls a date gets format "date" (or a YYYY-MM
+// pattern) for apps that check arguments. Gemini's own schema can't carry
+// these, so they're only added here. Fields that also take a time, or an
+// empty string to clear, are left alone.
+var (
+	dateFieldRe   = regexp.MustCompile(`ISO date|YYYY-MM`)
+	notJustDateRe = regexp.MustCompile(`(?i)timestamp|offset|RFC3339|HH:MM|clear|''`)
+)
 
 func jsonSchema(sc *genai.Schema) map[string]any {
 	out := map[string]any{}
@@ -511,6 +529,14 @@ func jsonSchema(sc *genai.Schema) map[string]any {
 	}
 	if sc.Format != "" {
 		out["format"] = sc.Format
+	} else if sc.Type == genai.TypeString {
+		switch {
+		case !dateFieldRe.MatchString(sc.Description) || notJustDateRe.MatchString(sc.Description):
+		case strings.Contains(sc.Description, "YYYY-MM") && !strings.Contains(sc.Description, "YYYY-MM-DD"):
+			out["pattern"] = `^\d{4}-\d{2}$`
+		default:
+			out["format"] = "date"
+		}
 	}
 	if sc.Items != nil {
 		out["items"] = jsonSchema(sc.Items)

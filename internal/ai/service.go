@@ -96,6 +96,9 @@ type Service struct {
 	tools             []Tool
 	tmdbAPIKey        string
 	reminderQueue     reminderqueue.Queue
+	// AppURL is the web app's origin (https://www.ohmysajni.com), so search
+	// and fetch can link each item. Empty gives bare paths.
+	AppURL string
 	// OnChange, when set, is told after a mutating tool writes data in a
 	// scope ("habits") so devices can be pinged to refresh.
 	OnChange func(uid, scope string)

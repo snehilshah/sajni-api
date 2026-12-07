@@ -249,6 +249,22 @@ func TestConnectFlow(t *testing.T) {
 	if !strings.Contains(text, "Pay rent") {
 		t.Fatalf("list_tasks → %s", text)
 	}
+	// search answers as ChatGPT's company knowledge expects: structured
+	// results whose ids fetch reads.
+	_, m = rpc(access, `{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"search","arguments":{"query":"rent"}}}`)
+	sc, _ := m["result"].(map[string]any)["structuredContent"].(map[string]any)
+	results, _ := sc["results"].([]any)
+	if len(results) == 0 {
+		t.Fatalf("search → %v", m)
+	}
+	hit := results[0].(map[string]any)
+	if hit["title"] != "Pay rent" || !strings.HasPrefix(hit["url"].(string), "/tasks?focus=") {
+		t.Fatalf("search hit %v", hit)
+	}
+	_, m = rpc(access, `{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"fetch","arguments":{"id":"`+hit["id"].(string)+`"}}}`)
+	if doc, _ := m["result"].(map[string]any)["structuredContent"].(map[string]any); doc["title"] != "Pay rent" || doc["text"] == nil {
+		t.Fatalf("fetch → %v", m)
+	}
 	_, m = rpc(access, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_task","arguments":{"title":"x"}}}`)
 	if m["result"].(map[string]any)["isError"] != true {
 		t.Fatalf("read-only write allowed: %v", m)
@@ -280,6 +296,8 @@ func TestConnectFlow(t *testing.T) {
 	rs.Close()
 	want := []row{
 		{"Test GPT", "list_tasks", "ok", "", ""},
+		{"Test GPT", "search", "ok", "", ""},
+		{"Test GPT", "fetch", "ok", "", ""},
 		{"Test GPT", "create_task", "refused", "", ""},
 		{"Test GPT", "create_task", "ok", "task_created", "Call the bank"},
 	}

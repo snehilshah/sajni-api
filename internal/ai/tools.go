@@ -346,13 +346,13 @@ func (s *Service) buildTools() []Tool {
 			Name:        "list_tasks",
 			Description: "List the user's tasks with optional filters. Use this before suggesting actions on tasks. Smart filters: 'my_day' (due today), 'important' (starred), 'planned' (has due date), 'week' (week-scoped tasks for the current week), 'month' (month goals for the current month), 'missed' (overdue and still open — past due_date, not done/scratched; a month goal's child sessions are rolled up to the goal, not listed individually), 'blocked', 'inbox' (no list). Scratched (abandoned) tasks are excluded from every smart filter; pass status='scratched' to see them. due_from/due_to match each task's deadline: its due_date, else the Sunday of its week (week tasks), else the last day of its month (month goals); due_by shows it when it isn't due_date. Sorted by starred, priority, then deadline. Each row has open_days (days since created, open tasks only), missed_count (times it went past its date unfinished) and list_name.",
 			Schema: obj(map[string]*genai.Schema{
-				"smart":     str("Smart-list shortcut: 'my_day' | 'important' | 'planned' | 'week' | 'month' | 'missed' | 'blocked' | 'inbox' | 'all'."),
+				"smart":     strEnum("Smart-list shortcut: 'my_day' | 'important' | 'planned' | 'week' | 'month' | 'missed' | 'blocked' | 'inbox' | 'all'.", "my_day", "important", "planned", "week", "month", "missed", "blocked", "inbox", "all"),
 				"list_id":   intg("Filter to a specific user list."),
 				"parent_id": intg("Set to non-zero to fetch children of a parent task. Default returns top-level only."),
-				"status":    str("Filter by status: 'open' (todo, in progress or blocked: anything still to do), 'todo', 'in_progress', 'blocked', 'done', 'scratched'."),
+				"status":    strEnum("Filter by status: 'open' (todo, in progress or blocked: anything still to do), 'todo', 'in_progress', 'blocked', 'done', 'scratched'.", "open", "todo", "in_progress", "blocked", "done", "scratched"),
 				"due_from":  str("Deadline on or after, ISO date YYYY-MM-DD."),
 				"due_to":    str("Deadline on or before, ISO date YYYY-MM-DD."),
-				"priority":  str("Filter by priority: 'max', 'high', 'medium', 'low'."),
+				"priority":  strEnum("Filter by priority: 'max', 'high', 'medium', 'low'.", "max", "high", "medium", "low"),
 				"important": boolean("Restrict to starred tasks."),
 				"limit":     intg("Maximum tasks to return (default 50, at most 200)."),
 			}),
@@ -434,8 +434,8 @@ func (s *Service) buildTools() []Tool {
 			Name:        "list_media",
 			Description: "List the user's media library. Use to avoid recommending things they already have.",
 			Schema: obj(map[string]*genai.Schema{
-				"status": str("Canonical media status: 'pending', 'in_progress', 'complete', 'waiting', 'new_season', 'upcoming', 'dropped', 'scratched', or 'archived'. new_season is system-detected and read-only."),
-				"type":   str("'movie', 'show', 'book'."),
+				"status": strEnum("Canonical media status: 'pending', 'in_progress', 'complete', 'waiting', 'new_season', 'upcoming', 'dropped', 'scratched', or 'archived'. new_season is system-detected and read-only.", "pending", "in_progress", "complete", "waiting", "new_season", "upcoming", "dropped", "scratched", "archived"),
+				"type":   strEnum("'movie', 'show', 'book'.", "movie", "show", "book"),
 				"limit":  intg("Default 30."),
 			}),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
@@ -446,7 +446,7 @@ func (s *Service) buildTools() []Tool {
 			Name:        "list_bookmarks",
 			Description: "List the user's saved bookmarks (links to videos, articles, sites). Filter by kind, unread (read-later queue), or a substring query.",
 			Schema: obj(map[string]*genai.Schema{
-				"kind":   str("'video' | 'site'."),
+				"kind":   strEnum("'video' | 'site'.", "video", "site"),
 				"unread": boolean("true = only the read-later queue, false = only already-read."),
 				"query":  str("Optional ILIKE substring over title/url/note."),
 				"limit":  intg("Default 30."),
@@ -540,7 +540,7 @@ func (s *Service) buildTools() []Tool {
 		},
 		{
 			Name:        "finance_category",
-			Description: "One spending category in a month, for 'why is Food so high', 'what made subscriptions go up', 'what did I spend on Party': spent, count, typical payment, usual and change (as finance_month), its spending in the last six months, places (titles) with each one's change vs usual (what moved it, rises and falls), every payment that month (newest first; refunds negative; recurring = linked to a Recurring item), and for_others (what was paid for other people in it, not counted in spent). category_id comes from finance_month's categories or list_categories. Read-only.",
+			Description: "One spending category in a month, for 'why is Food so high', 'what made subscriptions go up', 'what did I spend on Party': spent, count, typical payment, usual and change (as finance_month), its spending in the last six months, places (titles) with each one's change vs usual (what moved it, rises and falls), every payment that month (newest first; refunds negative; recurring = linked to a Recurring item), and for_others (what was paid for other people in it, not counted in spent). category_id comes from finance_month's categories or list_finance_categories. Read-only.",
 			Schema: obj(map[string]*genai.Schema{
 				"category_id": intg("The spending category's id."),
 				"month":       str("YYYY-MM. Defaults to this month."),
@@ -599,7 +599,7 @@ func (s *Service) buildTools() []Tool {
 			Name:        "list_finance_categories",
 			Description: "List the user's finance categories (such as 'Food & Dining', 'Rent', 'Utilities', 'Salary', etc.) with their kind ('expense' or 'income'). Each kind has one 'Unknown' (fallback: true): where a row goes when no better category fits; it can't be deleted or renamed, and a row in it still needs sorting.",
 			Schema: obj(map[string]*genai.Schema{
-				"kind": str("Optional filter: 'expense' | 'income'."),
+				"kind": strEnum("Optional filter: 'expense' | 'income'.", "expense", "income"),
 			}),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return listCategoriesTool(ctx, d, uid, args)
@@ -632,22 +632,11 @@ func (s *Service) buildTools() []Tool {
 			},
 		},
 		{
-			Name:        "search",
-			Description: "Free-text search across memos, tasks, notes (titles and folders), habits, events, media, and transactions (not journal text: use list_journal_entries). Use for 'find anything about X' style questions. Each hit has a ref; pass it to fetch for the full item.",
-			Schema: obj(map[string]*genai.Schema{
-				"q":     str("Search query."),
-				"types": arrayOf(str(""), "Optional whitelist of types: memo, task, note, journal, habit, media, transaction."),
-			}, "q"),
-			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
-				return runSearchTool(ctx, d, uid, args)
-			},
-		},
-		{
 			Name:        "tmdb_search",
 			Description: "Search TMDB for real movie or show metadata (title, year, release_date, release_state, poster, overview). Use this before recommending media so the suggestion comes with real data and an external_id you can pass to add_media.",
 			Schema: obj(map[string]*genai.Schema{
 				"q":    str("Movie or show title to search."),
-				"type": str("'movie' or 'show'. Defaults to movie."),
+				"type": strEnum("'movie' or 'show'. Defaults to movie.", "movie", "show"),
 			}, "q"),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return tmdbSearchTool(ctx, argStr(args, "q"), argStr(args, "type"), tmdbAPIKey)
@@ -675,7 +664,7 @@ func (s *Service) buildTools() []Tool {
 			Schema: obj(map[string]*genai.Schema{
 				"title":            str("Required. Short title."),
 				"description":      str("Optional details."),
-				"priority":         str("'max' | 'high' | 'medium' | 'low' (max = the most urgent). Default 'medium'."),
+				"priority":         strEnum("'max' | 'high' | 'medium' | 'low' (max = the most urgent). Default 'medium'.", "max", "high", "medium", "low"),
 				"color":            str("Optional task accent: #2D5A4F, #7C9A92, #C49A6C, #A14B4F, #4F6FA1, #8B6FA1, or #7A7A7A."),
 				"due_date":         str("Optional ISO date YYYY-MM-DD."),
 				"week_of":          str("Optional. Makes this a week-scoped task with no specific day — pass the ISO Monday date (YYYY-MM-DD) of the target week. Shows in the 'This Week' list. Mutually exclusive with due_date."),
@@ -717,7 +706,7 @@ func (s *Service) buildTools() []Tool {
 				"id":             intg("Required. Task id (use list_tasks to find it)."),
 				"title":          str("Optional. New title."),
 				"description":    str("Optional. New details."),
-				"priority":       str("Optional. 'max' | 'high' | 'medium' | 'low'."),
+				"priority":       strEnum("Optional. 'max' | 'high' | 'medium' | 'low'.", "max", "high", "medium", "low"),
 				"color":          str("Optional task accent from the supported muted palette. Pass an empty string to clear it."),
 				"due_date":       str("Optional. New due date, ISO YYYY-MM-DD."),
 				"list_id":        intg("Optional. Move the task into this list."),
@@ -910,7 +899,7 @@ func (s *Service) buildTools() []Tool {
 			Mutating:    true,
 			Schema: obj(map[string]*genai.Schema{
 				"name":      str("Required. Short label, 20 characters max (e.g. 'Morning walk')."),
-				"frequency": str("'daily' | 'weekly' | 'fortnightly' | 'monthly'. Default 'daily'."),
+				"frequency": strEnum("'daily' | 'weekly' | 'fortnightly' | 'monthly'. Default 'daily'.", "daily", "weekly", "fortnightly", "monthly"),
 				"color":     str("Hex like '#2D5A4F'."),
 			}, "name"),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
@@ -1139,8 +1128,8 @@ func (s *Service) buildTools() []Tool {
 			Mutating:    true,
 			Schema: obj(map[string]*genai.Schema{
 				"title":        str("Required. Exact title."),
-				"type":         str("'movie' | 'show' | 'book'."),
-				"status":       str("'pending' | 'in_progress' | 'complete' | 'waiting' | 'dropped' | 'scratched' | 'archived'. Pick based on the user's wording — past tense ⇒ 'complete'. Default 'pending' only when unclear. Upcoming is derived automatically from a future release_date."),
+				"type":         strEnum("'movie' | 'show' | 'book'.", "movie", "show", "book"),
+				"status":       strEnum("'pending' | 'in_progress' | 'complete' | 'waiting' | 'dropped' | 'scratched' | 'archived'. Pick based on the user's wording — past tense ⇒ 'complete'. Default 'pending' only when unclear. Upcoming is derived automatically from a future release_date.", "pending", "in_progress", "complete", "waiting", "dropped", "scratched", "archived"),
 				"external_id":  str("Optional TMDB external id from tmdb_search."),
 				"year":         intg("Optional release year."),
 				"release_date": str("Optional release date from tmdb_search, YYYY-MM-DD."),
@@ -1207,9 +1196,9 @@ func (s *Service) buildTools() []Tool {
 			Mutating:    true,
 			Schema: obj(map[string]*genai.Schema{
 				"name":          str("Required. e.g. 'Netflix', 'Home Contrib', 'Salary'."),
-				"kind":          str("'subscription' (fixed amount, default) or 'bill' (varies)."),
+				"kind":          strEnum("'subscription' (fixed amount, default) or 'bill' (varies).", "subscription", "bill"),
 				"amount":        num("Required for a fixed amount; the estimate when it varies."),
-				"frequency":     str("weekly | fortnightly | monthly | bimonthly | quarterly | yearly. Default monthly."),
+				"frequency":     strEnum("weekly | fortnightly | monthly | bimonthly | quarterly | yearly. Default monthly.", "weekly", "fortnightly", "monthly", "bimonthly", "quarterly", "yearly"),
 				"next_due_date": str("ISO date of the next payment. Defaults to today. Its day of the month is kept (a 31st stays the last day in shorter months)."),
 				"account_id":    intg("The account it is paid from (or lands in, for income). Required when auto_renew=true."),
 				"category_id":   intg("Optional category (an income category for income)."),
@@ -1335,7 +1324,7 @@ func (s *Service) buildTools() []Tool {
 			Name:        "list_insights",
 			Description: "List the user's generated cross-module insights (spending spikes, habit streak correlations, journal cadence, etc). Optionally filter by window.",
 			Schema: obj(map[string]*genai.Schema{
-				"window": str("Optional: 1w | 2w | 1m | 6m | 1y."),
+				"window": strEnum("Optional: 1w | 2w | 1m | 6m | 1y.", "1w", "2w", "1m", "6m", "1y"),
 				"limit":  intg("Default 10."),
 			}),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
@@ -1378,7 +1367,7 @@ func (s *Service) buildTools() []Tool {
 			Mutating:    true,
 			Schema: obj(map[string]*genai.Schema{
 				"project_id": intg("Required. The Thinking project id (use list_thinking_projects)."),
-				"kind":       str("One of: note | entity | question | idea | reflection | claim | fact | hypothesis | evidence | contradiction | decision | todo. Default 'note'."),
+				"kind":       strEnum("One of: note | entity | question | idea | reflection | claim | fact | hypothesis | evidence | contradiction | decision | todo. Default 'note'.", "note", "entity", "question", "idea", "reflection", "claim", "fact", "hypothesis", "evidence", "contradiction", "decision", "todo"),
 				"content":    str("Required. The thought body (markdown ok)."),
 			}, "project_id", "content"),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
@@ -1443,7 +1432,7 @@ func (s *Service) buildTools() []Tool {
 				"account_id":         intg("Required. The target account ID."),
 				"category_id":        intg("Optional category identifier."),
 				"category_name":      str("Optional category name (e.g. 'Food', 'Groceries', 'Rent') to auto-match on backend. For a refund, the expense category it came back to."),
-				"type":               str("'expense' | 'income' | 'refund' | 'transfer'. Default 'expense'. Card or app cashback is a 'refund' (unlinked) in the Cashback category, not income. 'transfer' moves money from account_id to another account (to_account_id: paying a credit card bill, moving savings) or into an investment (to_investment_id); it is never spending and takes no category."),
+				"type":               strEnum("'expense' | 'income' | 'refund' | 'transfer'. Default 'expense'. Card or app cashback is a 'refund' (unlinked) in the Cashback category, not income. 'transfer' moves money from account_id to another account (to_account_id: paying a credit card bill, moving savings) or into an investment (to_investment_id); it is never spending and takes no category.", "expense", "income", "refund", "transfer"),
 				"to_investment_id":   intg("Transfer only: the investment (list_investments) the money goes into."),
 				"from_investment_id": intg("Transfer only: money coming back from this investment (list_investments) into account_id, e.g. an RD maturing or a SIP redeemed. amount is everything received; up to what's still invested comes back as a transfer (not income), the rest is filed as Interest income. Once nothing is left invested the investment is closed."),
 				"to_account_id":      intg("Transfer only: the account (list_finance_accounts) the money goes to, e.g. the credit card a bill payment went to."),
@@ -1557,7 +1546,7 @@ func (s *Service) buildTools() []Tool {
 				"account_id":               intg("Optional. Move the transaction to this account id."),
 				"category_id":              intg("Optional category id."),
 				"category_name":            str("Optional category name to auto-match (e.g. 'Groceries', 'Rent')."),
-				"type":                     str("Optional 'expense' | 'income' | 'refund'. A credit that was money back on a purchase is 'refund' (pass its expense category too)."),
+				"type":                     strEnum("Optional 'expense' | 'income' | 'refund'. A credit that was money back on a purchase is 'refund' (pass its expense category too).", "expense", "income", "refund"),
 				"amount":                   num("Optional positive amount."),
 				"description":              str("Optional new description."),
 				"note":                     str("Optional new note; an empty string clears it. #tags in it are picked up."),
@@ -1587,7 +1576,7 @@ func (s *Service) buildTools() []Tool {
 	tools = append(tools, financeSetupTools(d)...)
 	tools = append(tools, owedTools(d)...)
 	tools = append(tools, planTools(d, queue)...)
-	tools = append(tools, fetchTool(d, store))
+	tools = append(tools, searchTool(s), fetchTool(s))
 	tools = append(tools, noteTools(d, store)...)
 	return append(tools, standaloneReminderTools(d, queue)...)
 }
@@ -2270,78 +2259,6 @@ func listTxnsTool(ctx context.Context, d *db.DB, uid string, args map[string]any
 		out = append(out, row)
 	}
 	return page(out, limit), nil, nil
-}
-
-func runSearchTool(ctx context.Context, d *db.DB, uid string, args map[string]any) (any, map[string]any, error) {
-	q := argStr(args, "q")
-	types := argStrSlice(args, "types")
-	want := func(t string) bool {
-		if len(types) == 0 {
-			return true
-		}
-		for _, x := range types {
-			if x == t {
-				return true
-			}
-		}
-		return false
-	}
-	like := "%" + q + "%"
-	out := []map[string]any{}
-	add := func(t string, sqlText string) {
-		rows, err := d.QueryContext(ctx, sqlText, uid, q, like)
-		if err != nil {
-			return
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var id int64
-			var title, sub string
-			rows.Scan(&id, &title, &sub)
-			out = append(out, map[string]any{"type": t, "id": id, "ref": fmt.Sprintf("%s:%d", t, id), "title": title, "subtitle": sub})
-		}
-	}
-	if want("memo") {
-		add("memo", `SELECT id, LEFT(content,80), '' FROM memos WHERE user_id=$1 AND ($2='' OR content ILIKE $3) ORDER BY pinned DESC, updated_at DESC LIMIT 10`)
-	}
-	if want("task") {
-		add("task", `SELECT id, title, status FROM tasks WHERE user_id=$1 AND ($2='' OR title ILIKE $3 OR description ILIKE $3) ORDER BY updated_at DESC LIMIT 10`)
-	}
-	if want("note") {
-		add("note", `SELECT id, title, COALESCE(folder,'') FROM notes WHERE user_id=$1 AND ($2='' OR title ILIKE $3 OR folder ILIKE $3) ORDER BY updated_at DESC LIMIT 10`)
-	}
-	if want("habit") {
-		add("habit", `SELECT id, name, frequency FROM habits WHERE user_id=$1 AND ($2='' OR name ILIKE $3) LIMIT 10`)
-	}
-	if want("event") {
-		add("event", `
-			SELECT e.id, e.name,
-			       COALESCE((
-					SELECT ee.note FROM event_entries ee
-					WHERE ee.user_id=e.user_id AND ee.event_id=e.id AND ee.note ILIKE $3
-					ORDER BY ee.occurred_at DESC LIMIT 1
-				), 'Event')
-			FROM events e
-			WHERE e.user_id=$1 AND ($2='' OR e.name ILIKE $3 OR e.description ILIKE $3 OR EXISTS(
-				SELECT 1 FROM event_entries ee
-				WHERE ee.user_id=e.user_id AND ee.event_id=e.id AND ee.note ILIKE $3
-			))
-			ORDER BY e.updated_at DESC LIMIT 10`)
-	}
-	if want("media") {
-		add("media", `SELECT id, title, type FROM media WHERE user_id=$1 AND ($2='' OR title ILIKE $3 OR genre ILIKE $3) ORDER BY updated_at DESC LIMIT 10`)
-	}
-	if want("transaction") {
-		add("transaction", `
-			SELECT t.id,
-			       t.description || ' - ' || (t.txn_at AT TIME ZONE 'Asia/Kolkata')::date::text AS title,
-			       a.currency || ' ' || t.amount::text AS subtitle
-			FROM fin_transactions t
-			JOIN fin_accounts a ON a.id = t.account_id
-			WHERE t.user_id=$1 AND ($2='' OR t.description ILIKE $3)
-			ORDER BY t.txn_at DESC LIMIT 10`)
-	}
-	return map[string]any{"items": out, "count": len(out)}, nil, nil
 }
 
 func tmdbReleaseState(releaseDate string) string {
@@ -4563,7 +4480,7 @@ func financeCategoryTool(ctx context.Context, d *db.DB, uid string, args map[str
 	}
 	catID := int64(argInt(args, "category_id", 0))
 	if catID <= 0 {
-		return nil, nil, fmt.Errorf("category_id is required (list_categories gives the ids)")
+		return nil, nil, fmt.Errorf("category_id is required (list_finance_categories gives the ids)")
 	}
 	rep, err := finstats.BuildCategory(ctx, d, uid, catID, month, now)
 	if errors.Is(err, sql.ErrNoRows) {
