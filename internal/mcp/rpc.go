@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 	"google.golang.org/genai"
@@ -513,6 +515,31 @@ var (
 	notJustDateRe = regexp.MustCompile(`(?i)timestamp|offset|RFC3339|HH:MM|clear|''`)
 )
 
+// trimRequiredWord drops a leading "Required." or "Optional." that the
+// schema's required list already says (the in-app model, which reads the
+// same text, keeps it).
+func trimRequiredWord(d string, required bool) string {
+	word := "Optional"
+	if required {
+		word = "Required."
+	}
+	rest, ok := strings.CutPrefix(d, word)
+	if !ok {
+		return d
+	}
+	if !required {
+		rest, _ = strings.CutPrefix(rest, ".")
+		if rest != "" && rest[0] != ' ' {
+			return d // "Optionally…"
+		}
+	}
+	rest = strings.TrimSpace(rest)
+	if r, n := utf8.DecodeRuneInString(rest); n > 0 {
+		rest = string(unicode.ToUpper(r)) + rest[n:]
+	}
+	return rest
+}
+
 func jsonSchema(sc *genai.Schema) map[string]any {
 	out := map[string]any{}
 	if sc == nil {
@@ -544,7 +571,15 @@ func jsonSchema(sc *genai.Schema) map[string]any {
 	if len(sc.Properties) > 0 {
 		props := map[string]any{}
 		for k, v := range sc.Properties {
-			props[k] = jsonSchema(v)
+			p := jsonSchema(v)
+			if d, ok := p["description"].(string); ok {
+				if d = trimRequiredWord(d, slices.Contains(sc.Required, k)); d != "" {
+					p["description"] = d
+				} else {
+					delete(p, "description")
+				}
+			}
+			props[k] = p
 		}
 		out["properties"] = props
 	}

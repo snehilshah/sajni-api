@@ -119,3 +119,65 @@ func TestSearchMatchesWordsAndFetchGivesADocument(t *testing.T) {
 		t.Fatal("fetched another user's task")
 	}
 }
+
+// Needs a scratch Postgres: SAJNI_TEST_DATABASE_URL=postgres://… go test ./internal/ai
+func TestListTransactionsPagesFiltersAndTotals(t *testing.T) {
+	d, err := db.New(dbtest.URL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ctx := context.Background()
+	uid := "01900000-0000-7000-8000-0000000000e4"
+	d.Exec(`DELETE FROM users WHERE id = $1`, uid)
+	if _, err := d.Exec(`INSERT INTO users (id, email, name, timezone) VALUES ($1, 'txns@test', 'T', 'Asia/Kolkata')`, uid); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM users WHERE id = $1`, uid)
+	var slate, acct int64
+	d.QueryRow(`INSERT INTO fin_slates (user_id, name, is_plain) VALUES ($1, 'Plain', TRUE) RETURNING id`, uid).Scan(&slate)
+	d.QueryRow(`INSERT INTO fin_accounts (user_id, name, type) VALUES ($1, 'HDFC', 'savings') RETURNING id`, uid).Scan(&acct)
+	add := func(typ, desc string, amount float64, at string) {
+		t.Helper()
+		if _, err := d.Exec(`INSERT INTO fin_transactions (user_id, account_id, type, amount, description, txn_at, slate_id) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+			uid, acct, typ, amount, desc, at, slate); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("expense", "Swiggy order", 300, "2026-11-01T10:00:00+05:30")
+	add("expense", "Swiggy Instamart", 200, "2026-11-02T10:00:00+05:30")
+	add("expense", "Zomato", 150, "2026-11-03T10:00:00+05:30")
+	add("income", "Salary", 50000, "2026-11-01T09:00:00+05:30")
+	// 00:30 IST on the 4th is the 3rd in UTC: it's the 4th for the user.
+	add("expense", "Late chai", 20, "2026-11-04T00:30:00+05:30")
+
+	list := func(args map[string]any) map[string]any {
+		t.Helper()
+		got, _, err := listTxnsTool(ctx, d, uid, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.(map[string]any)
+	}
+	first := list(map[string]any{"types": []any{"expense"}, "limit": 2.0})
+	if first["count"] != 2 || first["has_more"] != true || first["next_offset"] != int64(2) {
+		t.Fatalf("first page: %v", first)
+	}
+	totals := first["totals_by_type"].(map[string]any)
+	if exp := totals["expense"].(map[string]any); exp["sum"] != 670.0 || exp["count"] != int64(4) || totals["income"] != nil {
+		t.Fatalf("totals: %v", totals)
+	}
+	second := list(map[string]any{"types": []any{"expense"}, "limit": 2.0, "offset": 2.0})
+	if second["count"] != 2 || second["has_more"] != false {
+		t.Fatalf("second page: %v", second)
+	}
+	if row := first["items"].([]map[string]any)[0]; row["description"] != "Late chai" || row["date"] != "2026-11-04" || row["account"] != "HDFC" {
+		t.Fatalf("newest row: %v", row)
+	}
+	if got := list(map[string]any{"query": "swiggy"}); got["count"] != 2 {
+		t.Fatalf("swiggy: %v", got)
+	}
+	if got := list(map[string]any{"date_from": "2026-11-04", "date_to": "2026-11-04"}); got["count"] != 1 {
+		t.Fatalf("the user's 4th: %v", got)
+	}
+}

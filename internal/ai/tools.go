@@ -134,13 +134,26 @@ func KindLabel(kind string) string {
 // page shapes a list read: the query fetched one row past limit, so
 // has_more tells the model the list was cut (it must not sum or count a
 // cut list as if it were everything).
-func page(out []map[string]any, limit int64) map[string]any {
+//
+// offset is where this page started; next_offset, set when more follow, is
+// the offset for the next page.
+func page(out []map[string]any, limit, offset int64) map[string]any {
 	more := int64(len(out)) > limit
 	if more {
 		out = out[:limit]
 	}
-	return map[string]any{"items": out, "count": len(out), "has_more": more}
+	res := map[string]any{"items": out, "count": len(out), "has_more": more}
+	if more {
+		res["next_offset"] = offset + limit
+	}
+	return res
 }
+
+// argOffset is a list tool's "offset": rows to skip, from a previous page's
+// next_offset.
+func argOffset(args map[string]any) int64 { return min(max(argInt(args, "offset", 0), 0), 100000) }
+
+const offsetHelp = "Rows to skip: pass next_offset from the previous page to get the next one."
 
 // ----- schema helpers -----
 
@@ -355,6 +368,7 @@ func (s *Service) buildTools() []Tool {
 				"priority":  strEnum("Filter by priority: 'max', 'high', 'medium', 'low'.", "max", "high", "medium", "low"),
 				"important": boolean("Restrict to starred tasks."),
 				"limit":     intg("Maximum tasks to return (default 50, at most 200)."),
+				"offset":    intg(offsetHelp),
 			}),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return listTasksTool(ctx, d, uid, args)
@@ -403,7 +417,8 @@ func (s *Service) buildTools() []Tool {
 			Schema: obj(map[string]*genai.Schema{
 				"date_from": str("Lower bound ISO date."),
 				"date_to":   str("Upper bound ISO date."),
-				"limit":     intg("Default 20."),
+				"limit":     intg("Default 20, at most 100."),
+				"offset":    intg(offsetHelp),
 			}),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return listJournalTool(ctx, d, uid, args)
@@ -423,8 +438,9 @@ func (s *Service) buildTools() []Tool {
 			Name:        "list_recent_memos",
 			Description: "Read recent memos. Optional substring filter via 'query'.",
 			Schema: obj(map[string]*genai.Schema{
-				"limit": intg("Default 20."),
-				"query": str("Optional ILIKE substring."),
+				"limit":  intg("Default 20, at most 100."),
+				"offset": intg(offsetHelp),
+				"query":  str("Optional ILIKE substring."),
 			}),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return listMemosTool(ctx, d, uid, args)
@@ -436,7 +452,8 @@ func (s *Service) buildTools() []Tool {
 			Schema: obj(map[string]*genai.Schema{
 				"status": strEnum("Canonical media status: 'pending', 'in_progress', 'complete', 'waiting', 'new_season', 'upcoming', 'dropped', 'scratched', or 'archived'. new_season is system-detected and read-only.", "pending", "in_progress", "complete", "waiting", "new_season", "upcoming", "dropped", "scratched", "archived"),
 				"type":   strEnum("'movie', 'show', 'book'.", "movie", "show", "book"),
-				"limit":  intg("Default 30."),
+				"limit":  intg("Default 30, at most 100."),
+				"offset": intg(offsetHelp),
 			}),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return listMediaTool(ctx, d, uid, args)
@@ -473,14 +490,17 @@ func (s *Service) buildTools() []Tool {
 		},
 		{
 			Name:        "list_finance_transactions",
-			Description: "List finance transactions with filters. Each transaction includes its category_id/category_name and the slate it sits on. Filter by slate_id to see everything on one slate — that is how you answer 'what did the Goa trip cost'. Types: expense, income, transfer_out/transfer_in (a transfer_out with to_investment went into that investment), lend (money someone owes), lend_repayment, refund (money back on a purchase; nets off spending, not income) and writeoff (an adjusted lend: the user let it go, so it counts as spending and moves no money; shown as \"Adjusted\").",
+			Description: "List finance transactions with filters, newest first. Each row has its account, category_id/category_name and the slate it sits on; totals_by_type sums every matching row (not just this page), so use it for totals instead of adding up pages. Filter by slate_id to see everything on one slate — that is how you answer 'what did the Goa trip cost'. Types: expense, income, transfer_out/transfer_in (a transfer_out with to_investment went into that investment), lend (money someone owes), lend_repayment, refund (money back on a purchase; nets off spending, not income) and writeoff (an adjusted lend: the user let it go, so it counts as spending and moves no money; shown as \"Adjusted\").",
 			Schema: obj(map[string]*genai.Schema{
 				"account_id":    intg("Filter by account."),
 				"category_name": str("Filter by category name; several separated by commas match any of them. 'Unknown' = expenses, income and refunds still waiting for a category (the fallback every such row gets when nothing better fits)."),
 				"date_from":     str("ISO date."),
 				"date_to":       str("ISO date."),
 				"slate_id":      intg("Filter to one slate, from list_slates. Plain is a real slate, so pass its id to see normal life only."),
-				"limit":         intg("Default 50."),
+				"types":         arrayOf(strEnum("", "expense", "income", "transfer_out", "transfer_in", "lend", "lend_repayment", "refund", "writeoff"), "Optional: only these types."),
+				"query":         str("Optional words to find in the description, note or amount, e.g. 'swiggy' or 2724."),
+				"limit":         intg("Default 50, at most 200."),
+				"offset":        intg(offsetHelp),
 			}),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return listTxnsTool(ctx, d, uid, args)
@@ -1690,6 +1710,7 @@ func listTasksTool(ctx context.Context, d *db.DB, uid string, args map[string]an
 		vals = append(vals, dt)
 	}
 	limit := min(max(argInt(args, "limit", 50), 1), 200)
+	offset := argOffset(args)
 	q := `SELECT id,title,COALESCE(description,''),status,priority,
 	             COALESCE(due_date::text,''),COALESCE(scheduled_at::text,''),
 	             COALESCE(duration_minutes,30),
@@ -1704,7 +1725,7 @@ func listTasksTool(ctx context.Context, d *db.DB, uid string, args map[string]an
 	      FROM tasks WHERE ` + strings.Join(clauses, " AND ") +
 		fmt.Sprintf(` ORDER BY (status='done') ASC, important DESC NULLS LAST,
 		              CASE priority WHEN 'max' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
-		              %s NULLS LAST, created_at DESC LIMIT %d`, deadline, limit+1)
+		              %s NULLS LAST, created_at DESC, id DESC LIMIT %d OFFSET %d`, deadline, limit+1, offset)
 	rows, err := d.QueryContext(ctx, q, vals...)
 	if err != nil {
 		return nil, nil, err
@@ -1776,7 +1797,7 @@ func listTasksTool(ctx context.Context, d *db.DB, uid string, args map[string]an
 		}
 		out = append(out, row)
 	}
-	return page(out, limit), nil, nil
+	return page(out, limit, offset), nil, nil
 }
 
 // daysBetween counts calendar days from a to b in their own zone.
@@ -1887,9 +1908,10 @@ func listJournalTool(ctx context.Context, d *db.DB, uid string, args map[string]
 		vals = append(vals, dt)
 	}
 	limit := min(max(argInt(args, "limit", 20), 1), 100)
+	offset := argOffset(args)
 	q := `SELECT id, date::text FROM journal_entries WHERE ` +
 		strings.Join(clauses, " AND ") +
-		fmt.Sprintf(` ORDER BY date DESC LIMIT %d`, limit+1)
+		fmt.Sprintf(` ORDER BY date DESC LIMIT %d OFFSET %d`, limit+1, offset)
 	rows, err := d.QueryContext(ctx, q, vals...)
 	if err != nil {
 		return nil, nil, err
@@ -1902,7 +1924,7 @@ func listJournalTool(ctx context.Context, d *db.DB, uid string, args map[string]
 		rows.Scan(&id, &date)
 		out = append(out, map[string]any{"id": id, "date": date})
 	}
-	return page(out, limit), nil, nil
+	return page(out, limit, offset), nil, nil
 }
 
 func getJournalTool(ctx context.Context, d *db.DB, store storage.Storage, uid string, date string) (any, map[string]any, error) {
@@ -1931,12 +1953,13 @@ func getJournalTool(ctx context.Context, d *db.DB, store storage.Storage, uid st
 
 func listMemosTool(ctx context.Context, d *db.DB, uid string, args map[string]any) (any, map[string]any, error) {
 	limit := min(max(argInt(args, "limit", 20), 1), 100)
+	offset := argOffset(args)
 	q := argStr(args, "query")
 	rows, err := d.QueryContext(ctx, `
 		SELECT id, content, pinned, created_at
 		FROM memos
 		WHERE user_id=$1 AND ($2 = '' OR content ILIKE '%' || $2 || '%')
-		ORDER BY pinned DESC, created_at DESC LIMIT $3`, uid, q, limit+1)
+		ORDER BY pinned DESC, created_at DESC, id DESC LIMIT $3 OFFSET $4`, uid, q, limit+1, offset)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1949,7 +1972,7 @@ func listMemosTool(ctx context.Context, d *db.DB, uid string, args map[string]an
 		rows.Scan(&id, &content, &pinned, &created)
 		out = append(out, map[string]any{"id": id, "content": content, "pinned": pinned, "created_at": created})
 	}
-	return page(out, limit), nil, nil
+	return page(out, limit, offset), nil, nil
 }
 
 // mediaTasteTool digests the library into a small taste profile so the
@@ -2098,9 +2121,10 @@ func listMediaTool(ctx context.Context, d *db.DB, uid string, args map[string]an
 		vals = append(vals, t)
 	}
 	limit := min(max(argInt(args, "limit", 30), 1), 100)
+	offset := argOffset(args)
 	q := `SELECT id, title, type, status, COALESCE(rating,0), COALESCE(genre,''), COALESCE(year,0)
 	      FROM media WHERE ` + strings.Join(clauses, " AND ") +
-		fmt.Sprintf(` ORDER BY updated_at DESC LIMIT %d`, limit+1)
+		fmt.Sprintf(` ORDER BY updated_at DESC, id DESC LIMIT %d OFFSET %d`, limit+1, offset)
 	rows, err := d.QueryContext(ctx, q, vals...)
 	if err != nil {
 		return nil, nil, err
@@ -2114,7 +2138,7 @@ func listMediaTool(ctx context.Context, d *db.DB, uid string, args map[string]an
 		rows.Scan(&id, &title, &mtype, &status, &rating, &genre, &year)
 		out = append(out, map[string]any{"id": id, "title": title, "type": mtype, "status": status, "rating": rating, "genre": genre, "year": year})
 	}
-	return page(out, limit), nil, nil
+	return page(out, limit, offset), nil, nil
 }
 
 func listAccountsTool(ctx context.Context, d *db.DB, uid string) (any, map[string]any, error) {
@@ -2139,8 +2163,9 @@ func listAccountsTool(ctx context.Context, d *db.DB, uid string) (any, map[strin
 }
 
 func listTxnsTool(ctx context.Context, d *db.DB, uid string, args map[string]any) (any, map[string]any, error) {
+	// $2 is the user's timezone, for the calendar day of each row.
 	clauses := []string{"t.user_id=$1"}
-	vals := []any{uid}
+	vals := []any{uid, userTZLoc(ctx, d, uid).String()}
 	if a := argInt(args, "account_id", 0); a > 0 {
 		clauses = append(clauses, fmt.Sprintf("t.account_id=$%d", len(vals)+1))
 		vals = append(vals, a)
@@ -2170,11 +2195,11 @@ func listTxnsTool(ctx context.Context, d *db.DB, uid string, args map[string]any
 		vals = append(vals, ids)
 	}
 	if df := argStr(args, "date_from"); df != "" {
-		clauses = append(clauses, fmt.Sprintf("(t.txn_at AT TIME ZONE 'Asia/Kolkata')::date >= $%d", len(vals)+1))
+		clauses = append(clauses, fmt.Sprintf("(t.txn_at AT TIME ZONE $2)::date >= $%d", len(vals)+1))
 		vals = append(vals, df)
 	}
 	if dt := argStr(args, "date_to"); dt != "" {
-		clauses = append(clauses, fmt.Sprintf("(t.txn_at AT TIME ZONE 'Asia/Kolkata')::date <= $%d", len(vals)+1))
+		clauses = append(clauses, fmt.Sprintf("(t.txn_at AT TIME ZONE $2)::date <= $%d", len(vals)+1))
 		vals = append(vals, dt)
 	}
 	// slate_id=N filters to that slate. Plain is a real row, so no sentinel.
@@ -2182,17 +2207,28 @@ func listTxnsTool(ctx context.Context, d *db.DB, uid string, args map[string]any
 		clauses = append(clauses, fmt.Sprintf("t.slate_id=$%d", len(vals)+1))
 		vals = append(vals, p)
 	}
+	if types := argStrSlice(args, "types"); len(types) > 0 {
+		clauses = append(clauses, fmt.Sprintf("t.type = ANY($%d::text[])", len(vals)+1))
+		vals = append(vals, types)
+	}
+	if words := searchPatterns(argStr(args, "query")); len(words) > 0 {
+		clauses = append(clauses, strings.ReplaceAll(matchAll("t.description", "t.note", "t.amount::text"), "$2", fmt.Sprintf("$%d", len(vals)+1)))
+		vals = append(vals, words)
+	}
+	where := strings.Join(clauses, " AND ")
 	limit := min(max(argInt(args, "limit", 50), 1), 200)
-	q := `SELECT t.id, t.account_id, t.type, t.amount, t.description, (t.txn_at AT TIME ZONE 'Asia/Kolkata')::date::text, t.category_id, COALESCE(c.name, ''), t.slate_id, s.name,
+	offset := argOffset(args)
+	q := `SELECT t.id, t.account_id, a.name, t.type, t.amount, t.description, (t.txn_at AT TIME ZONE $2)::date::text, t.category_id, COALESCE(c.name, ''), t.slate_id, s.name,
 	      t.split_of, t.refund_of,
 	      (SELECT json_agg(json_build_object('person', l.borrower, 'share', sp.amount, 'lend_id', l.id) ORDER BY sp.id)
 	         FROM fin_transactions sp JOIN fin_lends l ON l.source_transaction_id = sp.id WHERE sp.split_of = t.id),
 	      t.investment_id, COALESCE((SELECT i.name FROM fin_investments i WHERE i.id = t.investment_id), '')
 	      FROM fin_transactions t
+	      JOIN fin_accounts a ON a.id = t.account_id
 	      LEFT JOIN fin_categories c ON c.id = t.category_id
 	      JOIN fin_slates s ON s.id = t.slate_id
-	      WHERE ` + strings.Join(clauses, " AND ") +
-		fmt.Sprintf(` ORDER BY t.txn_at DESC LIMIT %d`, limit+1)
+	      WHERE ` + where +
+		fmt.Sprintf(` ORDER BY t.txn_at DESC, t.id DESC LIMIT %d OFFSET %d`, limit+1, offset)
 	rows, err := d.QueryContext(ctx, q, vals...)
 	if err != nil {
 		return nil, nil, err
@@ -2201,7 +2237,7 @@ func listTxnsTool(ctx context.Context, d *db.DB, uid string, args map[string]any
 	out := []map[string]any{}
 	for rows.Next() {
 		var id, acct int64
-		var ttype, desc, date string
+		var acctName, ttype, desc, date string
 		var amount float64
 		var catID sql.NullInt64
 		var slateID int64
@@ -2210,9 +2246,9 @@ func listTxnsTool(ctx context.Context, d *db.DB, uid string, args map[string]any
 		var splitWith []byte
 		var investmentID sql.NullInt64
 		var investmentName string
-		rows.Scan(&id, &acct, &ttype, &amount, &desc, &date, &catID, &catName, &slateID, &slateName, &splitOf, &refundOf, &splitWith, &investmentID, &investmentName)
+		rows.Scan(&id, &acct, &acctName, &ttype, &amount, &desc, &date, &catID, &catName, &slateID, &slateName, &splitOf, &refundOf, &splitWith, &investmentID, &investmentName)
 		row := map[string]any{
-			"id": id, "account_id": acct, "type": ttype, "amount": amount,
+			"id": id, "account_id": acct, "account": acctName, "type": ttype, "amount": amount,
 			"description": desc, "date": date, "category_name": catName,
 		}
 		// A split bill: amount is the user's part, split_with each other
@@ -2258,7 +2294,31 @@ func listTxnsTool(ctx context.Context, d *db.DB, uid string, args map[string]any
 		}
 		out = append(out, row)
 	}
-	return page(out, limit), nil, nil
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	res := page(out, limit, offset)
+	// Totals over every matching row, not just this page, so a sum never
+	// needs every page.
+	// ($2, the timezone, is named so its type is known when no date filter uses it.)
+	trows, err := d.QueryContext(ctx, `SELECT t.type, SUM(t.amount), COUNT(*) FROM fin_transactions t
+		WHERE `+where+` AND $2::text <> '' GROUP BY t.type ORDER BY t.type`, vals...)
+	if err != nil {
+		log.Warn().Err(err).Msg("list_finance_transactions totals")
+	} else {
+		totals := map[string]any{}
+		for trows.Next() {
+			var ttype string
+			var sum float64
+			var n int64
+			if trows.Scan(&ttype, &sum, &n) == nil {
+				totals[ttype] = map[string]any{"sum": math.Round(sum*100) / 100, "count": n}
+			}
+		}
+		trows.Close()
+		res["totals_by_type"] = totals
+	}
+	return res, nil, nil
 }
 
 func tmdbReleaseState(releaseDate string) string {

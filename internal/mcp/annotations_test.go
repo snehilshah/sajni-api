@@ -124,3 +124,23 @@ func TestDateFormats(t *testing.T) {
 		t.Errorf("smart has no enum: %v", s)
 	}
 }
+
+func TestTrimRequiredWord(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		req  bool
+		want string
+	}{
+		{"Required. Task id.", true, "Task id."},
+		{"Required. Task id.", false, "Required. Task id."}, // conditional: keep it
+		{"Optional ISO date.", false, "ISO date."},
+		{"Optional. new title.", false, "New title."},
+		{"Optionally a note.", false, "Optionally a note."},
+		{"Optional.", false, ""},
+		{"Optional ₹ amount.", false, "₹ amount."},
+	} {
+		if got := trimRequiredWord(tc.in, tc.req); got != tc.want {
+			t.Errorf("%q (required %v) = %q, want %q", tc.in, tc.req, got, tc.want)
+		}
+	}
+}
