@@ -26,6 +26,7 @@ func noteTools(d *db.DB, store storage.Storage) []Tool {
 				"query":  str("Words in the title or summary."),
 				"pinned": boolean("Only pinned notes."),
 				"limit":  intg("Default 30, max 100."),
+				"offset": intg(offsetHelp),
 			}),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return listNotesTool(ctx, d, uid, args)
@@ -69,6 +70,7 @@ func noteTools(d *db.DB, store storage.Storage) []Tool {
 
 func listNotesTool(ctx context.Context, d *db.DB, uid string, args map[string]any) (any, map[string]any, error) {
 	limit := min(max(argInt(args, "limit", 30), 1), 100)
+	offset := argOffset(args)
 	where := []string{"n.user_id = $1"}
 	params := []any{uid}
 	arg := func(v any) string {
@@ -95,7 +97,7 @@ func listNotesTool(ctx context.Context, d *db.DB, uid string, args map[string]an
 		       COALESCE((SELECT array_agg(t.tag ORDER BY t.tag) FROM tags t
 		                 WHERE t.user_id = n.user_id AND t.entity_type = 'note' AND t.entity_id = n.id), '{}')
 		FROM notes n WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY n.pinned DESC, n.updated_at DESC, n.id DESC LIMIT `+lim, params...)
+		ORDER BY n.pinned DESC, n.updated_at DESC, n.id DESC LIMIT `+lim+` OFFSET `+arg(offset), params...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -127,7 +129,7 @@ func listNotesTool(ctx context.Context, d *db.DB, uid string, args map[string]an
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
-	res := page(out, limit)
+	res := page(out, limit, offset)
 	var folders []string
 	d.QueryRowContext(ctx, `SELECT COALESCE(array_agg(DISTINCT f ORDER BY f), '{}') FROM (
 		SELECT folder AS f FROM notes WHERE user_id = $1 AND folder <> ''

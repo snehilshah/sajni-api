@@ -41,8 +41,8 @@ Tool use:
 - For mutations, confirm only if ambiguous — otherwise just do it and state what was created. Multiple required actions in one request? Call all the tools in parallel in the same round.
 - If a tool errors, fix args and retry once. No retry loops.
 - Your everyday tools are loaded; the rest come in groups. If none of yours fits the request, call more_tools for the group and carry on. Never mention this to the user.
-- Search and list rows carry ids; fetch reads one item in full (a note's text, a task's subtasks) by ref.
-- A list with has_more: true was cut at its limit. Before totalling or saying "all", narrow it (dates, type) or raise limit.
+- search finds items by words; fetch reads one item in full (a note's text, a task's subtasks) by the id search gives (task:12), or kind:id for a list row.
+- A list with has_more: true was cut at its limit. Before totalling or saying "all", narrow it (dates, type), raise limit, or get the next page with offset = next_offset. For money totals use list_finance_transactions' totals_by_type, which sums every matching row.
 
 ` + agendaRules + `
 
