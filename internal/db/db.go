@@ -850,9 +850,11 @@ func (d *DB) ensureSchema() error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_fin_lend_settlements_borrower ON fin_lend_settlements(user_id, LOWER(BTRIM(borrower)));
 
-	-- Where each lend stands. repaid = what its pinned payments cover;
-	-- outstanding = what's left of it, never more than the person's total
-	-- (lends minus every payment, pinned or not), so once that total is
+	-- Where each lend stands. repaid = what its pinned payments cover.
+	-- outstanding = what's left of it once the person's total (lends minus
+	-- every payment, pinned or not) is spread over their lends newest
+	-- first: Overall payments and pin overflow clear the oldest lends
+	-- first, so the lends left open add up to the total, and once it is
 	-- ₹0 every lend of theirs is done. Read lend and person balances from
 	-- here, never by summing repayments.
 	CREATE OR REPLACE VIEW fin_lend_state AS
@@ -863,14 +865,19 @@ func (d *DB) ensureSchema() error {
 		FROM fin_lend_settlements s JOIN fin_transactions t ON t.id = s.transaction_id GROUP BY 1, 2
 	), pinned AS (
 		SELECT lend_id, SUM(amount) AS repaid FROM fin_lend_repayments GROUP BY 1
+	), lefts AS (
+		SELECT l.id, l.user_id, LOWER(BTRIM(l.borrower)) AS k, COALESCE(p.repaid, 0) AS repaid,
+			GREATEST(l.principal - COALESCE(p.repaid, 0), 0) AS rest,
+			COALESCE(SUM(GREATEST(l.principal - COALESCE(p.repaid, 0), 0)) OVER (PARTITION BY l.user_id, LOWER(BTRIM(l.borrower))
+				ORDER BY l.lent_at DESC, l.id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS newer
+		FROM fin_lends l
+		LEFT JOIN pinned p ON p.lend_id = l.id
 	)
-	SELECT l.id AS lend_id, l.user_id, o.k AS person,
-		COALESCE(p.repaid, 0) AS repaid,
-		LEAST(GREATEST(l.principal - COALESCE(p.repaid, 0), 0), GREATEST(o.owed - COALESCE(pd.paid, 0), 0)) AS outstanding
-	FROM fin_lends l
-	JOIN owed o ON o.user_id = l.user_id AND o.k = LOWER(BTRIM(l.borrower))
-	LEFT JOIN paid pd ON pd.user_id = l.user_id AND pd.k = o.k
-	LEFT JOIN pinned p ON p.lend_id = l.id;
+	SELECT x.id AS lend_id, x.user_id, x.k AS person, x.repaid,
+		LEAST(x.rest, GREATEST(GREATEST(o.owed - COALESCE(pd.paid, 0), 0) - x.newer, 0)) AS outstanding
+	FROM lefts x
+	JOIN owed o ON o.user_id = x.user_id AND o.k = x.k
+	LEFT JOIN paid pd ON pd.user_id = x.user_id AND pd.k = x.k;
 
 	-- Money the user owes someone: the mirror of a lend, kept simple. Each row
 	-- tags one transaction with a person. kind 'debt' (a borrow, or an owed row

@@ -522,7 +522,7 @@ func (s *Service) buildTools() []Tool {
 		},
 		{
 			Name:        "list_lends",
-			Description: "List money the user has lent, including borrower, source account, principal, repaid (payments pinned to this lend), outstanding (what is left of it, never more than the person's overall total), optional due date, and status. A lend is a receivable asset, not an expense.",
+			Description: "List money the user has lent, including borrower, source account, principal, repaid (payments pinned to this lend), outstanding (what is left of it once the person's overall total is spread over their lends, oldest cleared first), optional due date, and status. A lend is a receivable asset, not an expense.",
 			Schema:      obj(map[string]*genai.Schema{}),
 			Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
 				return listLendsTool(ctx, d, uid)

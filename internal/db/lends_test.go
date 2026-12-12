@@ -370,7 +370,8 @@ func TestPinnedSettlements(t *testing.T) {
 	order := lend(txn(card, "expense", 1836, "2026-10-11"), "Alefiya")
 	cashback := txn(wallet, "income", 200, "2026-10-11")
 	must(inTx(func(tx *sql.Tx) error { return SettleWith(ctx, tx, uid, "Alefiya", []int64{cashback}, nil) }))
-	expect("overall: first untouched", first, 0, 398)
+	// Overall clears the oldest lend first: ₹200 off the ₹398.
+	expect("overall: first cleared first", first, 0, 198)
 	expect("overall: order untouched", order, 0, 1836)
 	if net := personNet(t, d, uid); net != 2034 {
 		t.Fatalf("overall lowers the total: %.2f", net)
