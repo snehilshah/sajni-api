@@ -192,10 +192,10 @@ func standaloneReminderTools(d *db.DB, queue reminderqueue.Queue) []Tool {
 
 func reminderRecurrenceSchema() *genai.Schema {
 	return obj(map[string]*genai.Schema{
-		"frequency":    str("'daily' | 'weekly' | 'monthly' | 'yearly'. Omit the recurrence object for one-time reminders."),
+		"frequency":    strEnum("'daily' | 'weekly' | 'monthly' | 'yearly'. Omit the recurrence object for one-time reminders.", "daily", "weekly", "monthly", "yearly"),
 		"interval":     intg("Every N frequency units; default 1."),
 		"weekdays":     arrayOf(intg("0=Sunday through 6=Saturday."), "For weekly rules, selected weekdays."),
-		"monthly_mode": str("For monthly rules: 'date' or 'weekday'."),
+		"monthly_mode": strEnum("For monthly rules: 'date' or 'weekday'.", "date", "weekday"),
 		"month_day":    intg("For monthly date rules: 1 through 31."),
 		"weekday":      intg("For monthly weekday rules: 0=Sunday through 6=Saturday."),
 		"ordinal":      intg("For monthly weekday rules: 1 through 5, or -1 for last."),

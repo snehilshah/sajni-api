@@ -9,8 +9,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"google.golang.org/genai"
-
 	"sajni/internal/db"
 	"sajni/internal/storage"
 )
@@ -31,22 +29,6 @@ var fetchTables = map[string]string{
 	"habit":       "habits",
 	"project":     "thinking_projects",
 	"event":       "events",
-}
-
-func fetchTool(d *db.DB, store storage.Storage) Tool {
-	return Tool{
-		Name: "fetch",
-		Description: "Read one item in full by its ref, as search and the list tools give them: " +
-			"task:12, note:5 (with its text), memo:3, transaction:88, media:4, bookmark:9, reminder:2, habit:1, event:7, project:6, " +
-			"or journal:2026-11-16. Use it when a list or search shows the item but not the detail you need. " +
-			"Timestamps are UTC; convert to the user's time zone before reading out a day or time.",
-		Schema: obj(map[string]*genai.Schema{
-			"ref": str("type:id, e.g. note:5 or journal:2026-11-16."),
-		}, "ref"),
-		Handler: func(ctx context.Context, uid string, args map[string]any) (any, map[string]any, error) {
-			return runFetch(ctx, d, store, uid, argStr(args, "ref"))
-		},
-	}
 }
 
 func runFetch(ctx context.Context, d *db.DB, store storage.Storage, uid, ref string) (any, map[string]any, error) {
