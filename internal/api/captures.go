@@ -794,13 +794,22 @@ func copyFromOtherChannel(ctx context.Context, tx *sql.Tx, uid, channel, ref, ty
 	if acct != nil {
 		acctArg = *acct
 	}
+	// A row capture filed on an account it guessed from a name (every copy
+	// so far named no digits, and the row is still on the account capture
+	// chose) may be this payment even when this message's digits name
+	// another account: POP's "₹200 received on POP" lands on the card hinted
+	// "POP", then Kotak's SMS names 2851. The digits win: the row moves.
+	const guessed = `(t.transfer_pair IS NULL
+		AND EXISTS (SELECT 1 FROM fin_captures c WHERE c.txn_id = t.id)
+		AND NOT EXISTS (SELECT 1 FROM fin_captures c WHERE c.txn_id = t.id
+			AND (c.account_hint ~ '[0-9]' OR c.account_id IS DISTINCT FROM t.account_id)))`
 	rows, err := tx.QueryContext(ctx, `
-		SELECT t.id, t.amount, t.description,
+		SELECT t.id, t.amount, t.description, t.account_id,
 		       EXISTS (SELECT 1 FROM fin_captures c WHERE c.txn_id = t.id AND c.channel = $6),
 		       COALESCE((SELECT string_agg(DISTINCT c.ref, ',') FROM fin_captures c WHERE c.txn_id = t.id AND c.ref <> ''), '')
 		FROM fin_transactions t
 		WHERE t.user_id = $1 AND t.type = ANY($2) AND ABS(t.amount - $3) < 0.005
-		  AND ($4::bigint IS NULL OR NOT $9 OR t.account_id = $4)
+		  AND ($4::bigint IS NULL OR NOT $9 OR t.account_id = $4 OR `+guessed+`)
 		  AND (ABS(EXTRACT(EPOCH FROM (t.txn_at - $5))) <= $7
 		       OR EXISTS (SELECT 1 FROM fin_captures c WHERE c.txn_id = t.id AND ABS(EXTRACT(EPOCH FROM (c.received_at - $8))) <= $7))
 		ORDER BY t.account_id IS NOT DISTINCT FROM $4::bigint DESC, ABS(EXTRACT(EPOCH FROM (t.txn_at - $5)))`,
@@ -809,12 +818,17 @@ func copyFromOtherChannel(ctx context.Context, tx *sql.Tx, uid, channel, ref, ty
 		return 0, "", false, err
 	}
 	defer rows.Close()
+	type match struct {
+		id, account int64
+		label       string
+	}
+	var found *match
 	for rows.Next() {
-		var id int64
+		var m match
 		var amt float64
 		var desc, refs string
 		var reported bool
-		if err := rows.Scan(&id, &amt, &desc, &reported, &refs); err != nil {
+		if err := rows.Scan(&m.id, &amt, &desc, &m.account, &reported, &refs); err != nil {
 			return 0, "", false, err
 		}
 		if reported {
@@ -823,9 +837,23 @@ func copyFromOtherChannel(ctx context.Context, tx *sql.Tx, uid, channel, ref, ty
 		if ref != "" && refs != "" && !strings.Contains(","+refs+",", ","+ref+",") {
 			continue // both carry references and they differ: two payments
 		}
-		return id, moneyLabel(amt, desc), true, nil
+		m.label = moneyLabel(amt, desc)
+		found = &m
+		break
 	}
-	return 0, "", false, rows.Err()
+	if err := rows.Err(); err != nil || found == nil {
+		return 0, "", false, err
+	}
+	rows.Close()
+	if strict && acct != nil && found.account != *acct {
+		if _, err := tx.ExecContext(ctx, `UPDATE fin_transactions SET account_id = $3, updated_at = NOW() WHERE id = $1 AND user_id = $2`, found.id, uid, *acct); err != nil {
+			return 0, "", false, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE fin_captures SET account_id = $3 WHERE txn_id = $1 AND user_id = $2`, found.id, uid, *acct); err != nil {
+			return 0, "", false, err
+		}
+	}
+	return found.id, found.label, true, nil
 }
 
 // purgeAICalls drops AI usage ledger rows older than a year.

@@ -108,4 +108,28 @@ func TestCaptureCopyGuessedAccount(t *testing.T) {
 	if rows(rupay) != 1 {
 		t.Fatalf("other card: RuPay %d rows; want 1", rows(rupay))
 	}
+
+	// 22 Dec: POP's notification came first and landed on the card hinted
+	// "POP"; Kotak's SMS, naming 2851, is the same ₹200 and moves it to Kotak.
+	popFirst := parse("₹200 received on POP\nYou have received ₹200 from DARSHAN SANJAY BORNARE on POP App.",
+		ai.ParsedTxn{Amount: 200, Type: "income", Description: "Darshan Sanjay Bornare", Date: "2026-12-22", Time: "20:14", AccountHint: "POP"})
+	first := post(popFirst, "notification", "com.popclub.android", "")
+	want("POP first", first, "created")
+	kotakSMS := parse("Received Rs.200.00 in your Kotak Bank AC 2851 from DARSHAN SANJAY BORNA on 22-12-26.UPI Ref:262300726316",
+		ai.ParsedTxn{Amount: 200, Type: "income", Description: "Darshan Sanjay Borna", Date: "2026-12-22", Time: "20:14", AccountHint: "2851", RefID: "262300726316"})
+	second := post(kotakSMS, "sms", "JD-KOTAKB-S", "")
+	want("Kotak SMS second", second, "absorbed")
+	if second.TxnID != first.TxnID {
+		t.Fatalf("Kotak SMS joined %d, want %d", second.TxnID, first.TxnID)
+	}
+	var on int64
+	d.QueryRow(`SELECT account_id FROM fin_transactions WHERE id = $1`, first.TxnID).Scan(&on)
+	if on != kotak {
+		t.Fatalf("₹200 on account %d, want Kotak %d", on, kotak)
+	}
+	var stray int
+	d.QueryRow(`SELECT count(*) FROM fin_captures WHERE txn_id = $1 AND account_id IS DISTINCT FROM $2`, first.TxnID, kotak).Scan(&stray)
+	if stray != 0 {
+		t.Fatalf("%d captures of the ₹200 still on another account", stray)
+	}
 }
