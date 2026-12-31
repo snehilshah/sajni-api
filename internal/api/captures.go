@@ -407,15 +407,22 @@ func captureTransaction(deps Deps) http.HandlerFunc {
 			}
 			// Another copy may name what the first didn't (the card's SMS says
 			// "AMAZON PAY", the receipt mail "MSEDCL electricity"): an item
-			// with no account can match the payment now.
+			// with no account can match the payment now, and names it over
+			// the first copy's guess unless the owner has edited it.
 			if c.Outcome == "absorbed" && c.TxnID != 0 && c.Recurring == "" {
-				m, ok, err := db.MatchRecurring(ctx, tx, uid, c.TxnID, false, b.Text, parsed.Description)
+				untouched, err := asCaptured(ctx, tx, uid, c.TxnID)
+				if err != nil {
+					internalError(w, r, "match recurring", err)
+					return
+				}
+				m, ok, err := db.MatchRecurring(ctx, tx, uid, c.TxnID, untouched, b.Text, parsed.Description)
 				if err != nil {
 					internalError(w, r, "match recurring", err)
 					return
 				}
 				if ok {
 					c.tick(m)
+					c.Label = moneyLabel(parsed.Amount, m.Title)
 				}
 			}
 			if err := tx.Commit(); err != nil {
@@ -846,7 +853,7 @@ func copyFromOtherChannel(ctx context.Context, tx *sql.Tx, uid, channel, ref, ty
 	}
 	rows.Close()
 	if strict && acct != nil && found.account != *acct {
-		if _, err := tx.ExecContext(ctx, `UPDATE fin_transactions SET account_id = $3, updated_at = NOW() WHERE id = $1 AND user_id = $2`, found.id, uid, *acct); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE fin_transactions SET account_id = $3 WHERE id = $1 AND user_id = $2`, found.id, uid, *acct); err != nil {
 			return 0, "", false, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE fin_captures SET account_id = $3 WHERE txn_id = $1 AND user_id = $2`, found.id, uid, *acct); err != nil {
@@ -1133,6 +1140,17 @@ func accountType(ctx context.Context, q interface {
 	return typ
 }
 
+// asCaptured reports whether capture filed this row and the owner hasn't
+// edited it since. Every edit moves updated_at; capture's own later touches
+// (a fuller title, the right account, a recurring item's name) leave it.
+func asCaptured(ctx context.Context, tx *sql.Tx, uid string, txnID int64) (bool, error) {
+	var ok bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM fin_transactions t
+		WHERE t.id = $1 AND t.user_id = $2 AND t.updated_at <= t.created_at + INTERVAL '2 seconds'
+		  AND EXISTS (SELECT 1 FROM fin_captures c WHERE c.txn_id = t.id AND c.outcome = 'created'))`, txnID, uid).Scan(&ok)
+	return ok, err
+}
+
 // betterTitle lets a copy improve the title of the row it joins, only while
 // that title is still the one capture chose (never one the owner typed or a
 // learned payee name): a shop's receipt names what was bought ("Supercell"
@@ -1173,7 +1191,7 @@ func betterTitle(ctx context.Context, tx *sql.Tx, uid string, rowID int64, name 
 	if !receipt && !cut && !unnamed {
 		return "", nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE fin_transactions SET description = $1, updated_at = NOW() WHERE id = $2 AND user_id = $3`, name, rowID, uid); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE fin_transactions SET description = $1 WHERE id = $2 AND user_id = $3`, name, rowID, uid); err != nil {
 		return "", err
 	}
 	return name, nil

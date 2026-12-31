@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -250,7 +251,17 @@ func TestRecurringItemsTickThemselves(t *testing.T) {
 	// stays ticked.
 	var card int64
 	d.QueryRow(`INSERT INTO fin_accounts (user_id, name, type, match_hints) VALUES ($1,'Amazon Pay CC','credit_card','8004') RETURNING id`, uid).Scan(&card)
-	elec := int64(call("POST", "/api/finance/billers", map[string]any{"name": "MSEDCL Electricity", "kind": "bill", "amount": 3930, "next_due_date": "2026-12-16"})["id"].(float64))
+	var bills, shopping int64
+	d.QueryRow(`INSERT INTO fin_categories (user_id, name, kind) VALUES ($1,'Power bills','expense') RETURNING id`, uid).Scan(&bills)
+	d.QueryRow(`INSERT INTO fin_categories (user_id, name, kind) VALUES ($1,'Online shopping','expense') RETURNING id`, uid).Scan(&shopping)
+	if _, err := d.Exec(`INSERT INTO fin_merchant_categories (user_id, merchant, category_id) VALUES ($1,'amazon pay in u',$2)`, uid, shopping); err != nil {
+		t.Fatal(err)
+	}
+	filed := func(id int64) (title string, cat int64) {
+		d.QueryRow(`SELECT description, category_id FROM fin_transactions WHERE id = $1`, id).Scan(&title, &cat)
+		return
+	}
+	elec := int64(call("POST", "/api/finance/billers", map[string]any{"name": "MSEDCL Electricity", "kind": "bill", "amount": 3930, "next_due_date": "2026-12-16", "category_id": bills})["id"].(float64))
 	capture := func(text, source, channel, at string, p ai.ParsedTxn) captureResp {
 		canned[text] = p
 		b, _ := json.Marshal(call("POST", "/api/finance/captures", map[string]any{"text": text, "source": source, "sender": channel, "channel": channel, "sender_label": channel, "received_at": at}))
@@ -269,6 +280,44 @@ func TestRecurringItemsTickThemselves(t *testing.T) {
 		ai.ParsedTxn{Amount: 3500, Type: "expense", Description: "MSEDCL", Date: "2026-12-03", Time: "08:31", AccountHint: "8004"})
 	if mail.Outcome != "absorbed" || mail.TxnID != cardSMS.TxnID || mail.Recurring != "MSEDCL Electricity" || mail.RecurringDue != "2026-12-16" || due(elec) != "2027-01-16" {
 		t.Fatalf("mail copy: %+v, next %s", mail, due(elec))
+	}
+	// The learned rule had filed it as shopping; the item's name and category
+	// win while the row is still as capture left it.
+	if title, cat := filed(cardSMS.TxnID); title != "MSEDCL Electricity" || cat != bills || mail.Label != "₹3,500.00, MSEDCL Electricity" {
+		t.Fatalf("after the mail: %q in %d (bills %d, shopping %d), label %q", title, cat, bills, shopping, mail.Label)
+	}
+	// The card's own mail comes last and changes nothing.
+	capture("Your ICICI Bank Credit Card XX8004 has been used for INR 3,500.00. Info: AMAZON PAY IN UTILITY.", "notification", "com.google.android.gm/credit_cards/transaction alert", "2026-12-03T08:34:00+05:30",
+		ai.ParsedTxn{Amount: 3500, Type: "expense", Description: "Amazon Pay In Utility", Date: "2026-12-03", Time: "08:31", AccountHint: "8004"})
+	if title, cat := filed(cardSMS.TxnID); title != "MSEDCL Electricity" || cat != bills {
+		t.Fatalf("after the card's mail: %q in %d", title, cat)
+	}
+	// Next bill: the card's mail lengthens the title first, which isn't the
+	// owner's edit; the one after, the owner renames before Amazon's mail.
+	for _, c := range []struct {
+		month, amount, want string
+		owner               bool
+	}{{"2027-01", "3600", "MSEDCL Electricity", false}, {"2027-02", "3700", "Power for the shop", true}} {
+		amt, _ := strconv.ParseFloat(c.amount, 64)
+		on := c.month + "-03"
+		sms := capture("INR "+c.amount+" spent using ICICI Bank Card XX8004 on AMAZON PAY IN U.", "sms", "sms", on+"T08:31:30+05:30",
+			ai.ParsedTxn{Amount: amt, Type: "expense", Description: "Amazon Pay In U", Date: on, Time: "08:31", AccountHint: "8004"})
+		if _, err := d.Exec(`UPDATE fin_transactions SET created_at = created_at - INTERVAL '1 minute', updated_at = updated_at - INTERVAL '1 minute' WHERE id = $1`, sms.TxnID); err != nil {
+			t.Fatal(err)
+		}
+		wantCat := bills
+		if c.owner {
+			call("PUT", "/api/finance/transactions/"+strconv.FormatInt(sms.TxnID, 10), map[string]any{"description": c.want})
+			wantCat = shopping
+		} else {
+			capture("Your ICICI Bank Credit Card XX8004 has been used for INR "+c.amount+". Info: AMAZON PAY IN UTILITY.", "notification", "com.google.android.gm/credit_cards/transaction alert", on+"T08:31:50+05:30",
+				ai.ParsedTxn{Amount: amt, Type: "expense", Description: "Amazon Pay In Utility", Date: on, Time: "08:31", AccountHint: "8004"})
+		}
+		m := capture("Amazon Pay: Your payment of ₹"+c.amount+" for MSEDCL electricity bill was successful.", "notification", "com.google.android.gm/amazon pay/electricity bill payment", on+"T08:32:10+05:30",
+			ai.ParsedTxn{Amount: amt, Type: "expense", Description: "MSEDCL", Date: on, Time: "08:31", AccountHint: "8004"})
+		if title, cat := filed(sms.TxnID); m.TxnID != sms.TxnID || m.Recurring != "MSEDCL Electricity" || title != c.want || cat != wantCat {
+			t.Fatalf("%s: %+v, %q in %d, want %q in %d", c.month, m, title, cat, c.want, wantCat)
+		}
 	}
 	call("POST", "/api/finance/lends/paid-for", map[string]any{"borrower": "Papa", "transaction_ids": []int64{cardSMS.TxnID}, "due_date": ""})
 	var typ string
