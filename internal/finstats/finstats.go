@@ -50,6 +50,11 @@ type Row struct {
 	RecurringBill      int64
 	RecurringInParts   bool
 	RecurringBillTotal float64
+	// Salary: income linked to an income Recurring item.
+	Salary bool
+	// RefundOf is the purchase a refund came back for; Day is then the
+	// purchase's day, so the refund lowers the month it was bought in.
+	RefundOf *int64
 }
 
 // Spend is the row's signed spending (0 for income).
@@ -126,6 +131,8 @@ type Txn struct {
 	Reason   string  `json:"reason,omitempty"`
 	// Recurring: the payment is linked to a Recurring item.
 	Recurring bool `json:"recurring,omitempty"`
+	// Refunded: what came back; Amount is already less it (MadeUp only).
+	Refunded float64 `json:"refunded,omitempty"`
 }
 
 type Month struct {
@@ -137,6 +144,11 @@ type Month struct {
 	// Spent split: payments linked to a Recurring item, and the rest.
 	Recurring float64 `json:"recurring"`
 	Everyday  float64 `json:"everyday"`
+	// The month's Flow: see there.
+	Salary      float64 `json:"salary"`
+	ToSpend     float64 `json:"to_spend"`
+	Left        float64 `json:"left"`
+	OtherIncome float64 `json:"other_income"`
 }
 
 type Report struct {
@@ -197,6 +209,11 @@ type Report struct {
 	// RecurringItems: this month's cycles of the Recurring items (Build fills
 	// it; Compute alone leaves it empty).
 	RecurringItems []RecurringCycle `json:"recurring_items"`
+
+	Flow   Flow   `json:"flow"`
+	MadeUp MadeUp `json:"made_up"`
+	// Average of the last finished months; nil under two.
+	Average *Average `json:"average"`
 }
 
 const (
@@ -242,12 +259,16 @@ func Load(ctx context.Context, d *db.DB, uid string, month time.Time) ([]Row, ti
 	to := month.AddDate(0, 1, 0)
 	// The database gives every spend and income row a category (Unknown
 	// when nothing better fits); a blank one still reads as Unknown.
+	// A refund linked to its purchase counts on the purchase's day, and as
+	// recurring when the purchase was.
 	rows, err := d.QueryContext(ctx, `SELECT t.id, t.type, t.amount, t.description,
-			(t.txn_at AT TIME ZONE $4)::date::text, COALESCE(t.category_id, o.id), COALESCE(c.name, o.name, 'Unknown'),
+			(e.at AT TIME ZONE $4)::date::text, COALESCE(t.category_id, o.id), COALESCE(c.name, o.name, 'Unknown'),
 			COALESCE(c.color, o.color, '#9CA3AF'), COALESCE(s.is_plain, TRUE), COALESCE(s.name, ''),
 			rb.id, COALESCE(rb.name, ''), COALESCE(rb.kind, ''), COALESCE(rb.amount, 0),
-			COALESCE(rb.bill, 0), COALESCE(rb.in_parts, FALSE), COALESCE(rb.total, 0)
+			COALESCE(rb.bill, 0), COALESCE(rb.in_parts, FALSE), COALESCE(rb.total, 0), p.id
 		FROM fin_transactions t
+		LEFT JOIN fin_transactions p ON t.type = 'refund' AND p.id = t.refund_of AND p.user_id = t.user_id
+		CROSS JOIN LATERAL (SELECT COALESCE(p.txn_at, t.txn_at) AS at, p.id AS purchase) e
 		LEFT JOIN fin_categories c ON c.id = t.category_id
 		LEFT JOIN LATERAL (SELECT id, name, color FROM fin_categories
 			WHERE user_id = t.user_id AND fallback AND kind = CASE WHEN t.type = 'income' THEN 'income' ELSE 'expense' END) o ON t.category_id IS NULL
@@ -255,10 +276,10 @@ func Load(ctx context.Context, d *db.DB, uid string, month time.Time) ([]Row, ti
 		LEFT JOIN LATERAL (SELECT b.id, b.name, b.kind, b.amount, p.id AS bill, b.in_parts, p.amount AS total FROM fin_biller_payment_txns x
 			JOIN fin_biller_payments p ON p.id = x.payment_id
 			JOIN fin_billers b ON b.id = p.biller_id
-			WHERE x.txn_id = t.id AND NOT b.income ORDER BY p.due_date LIMIT 1) rb ON t.type <> 'income'
+			WHERE x.txn_id = COALESCE(e.purchase, t.id) AND b.income = (t.type = 'income') ORDER BY p.due_date LIMIT 1) rb ON TRUE
 		WHERE t.user_id = $1 AND t.type IN ('income','expense','writeoff','refund')
-		  AND (t.txn_at AT TIME ZONE $4)::date >= $2::date AND (t.txn_at AT TIME ZONE $4)::date < $3::date
-		ORDER BY t.txn_at, t.id`, uid, from.Format("2006-01-02"), to.Format("2006-01-02"), loc.String())
+		  AND (e.at AT TIME ZONE $4)::date >= $2::date AND (e.at AT TIME ZONE $4)::date < $3::date
+		ORDER BY e.at, t.id`, uid, from.Format("2006-01-02"), to.Format("2006-01-02"), loc.String())
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -269,8 +290,11 @@ func Load(ctx context.Context, d *db.DB, uid string, month time.Time) ([]Row, ti
 		var day string
 		if err := rows.Scan(&r.ID, &r.Type, &r.Amount, &r.Title, &day, &r.CategoryID, &r.Category, &r.Color, &r.Plain, &r.Slate,
 			&r.Recurring, &r.RecurringName, &r.RecurringKind, &r.RecurringAmount,
-			&r.RecurringBill, &r.RecurringInParts, &r.RecurringBillTotal); err != nil {
+			&r.RecurringBill, &r.RecurringInParts, &r.RecurringBillTotal, &r.RefundOf); err != nil {
 			return nil, time.Time{}, err
+		}
+		if r.Type == "income" {
+			r.Salary, r.Recurring = r.Recurring != nil, nil
 		}
 		r.Day, _ = time.ParseInLocation("2006-01-02", day, loc)
 		out = append(out, r)
@@ -415,6 +439,7 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 		return fmt.Sprint(*r.CategoryID)
 	}
 	trend := map[string]*Month{}
+	fromSalary := false
 	days := make([]Day, rep.DaysInMonth+1)
 	var thisRows []Row
 	// Everyday Plain expenses before this month, for "big for you".
@@ -439,6 +464,10 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 		rec := r.Recurring != nil
 		if r.Type == "income" {
 			tm.Income += r.Amount
+			if r.Salary {
+				tm.Salary += r.Amount
+				fromSalary = true
+			}
 		} else {
 			tm.Spent += r.Spend()
 			if rec {
@@ -646,6 +675,14 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 		return t
 	}
 	rep.BigLine, rep.Standouts = standouts(thisRows, bigHist, sizes, seenBefore, recPrev, catKey, toTxn, len(rows) > len(thisRows))
+	reasons := map[int64]string{}
+	for _, t := range rep.Standouts {
+		reasons[t.ID] = t.Reason
+	}
+	if len(rep.Standouts) > maxStand {
+		rep.Standouts = rep.Standouts[:maxStand]
+	}
+	rep.MadeUp = madeUp(thisRows, reasons, catKey, toTxn)
 	rep.Places = places(thisRows)
 
 	// Trend: the twelve months ending this one, from the first with data;
@@ -664,8 +701,18 @@ func Compute(rows []Row, month, now, first time.Time) Report {
 		if out.Income > 0 {
 			out.Rate = ptr(out.Saved / out.Income * 100)
 		}
+		f := Flow{FromSalary: fromSalary, Salary: tm.Income, Recurring: tm.Recurring, Everyday: tm.Everyday}
+		if fromSalary {
+			f.Salary, f.OtherIncome = tm.Salary, tm.Income-tm.Salary
+		}
+		f.settle()
+		out.Salary, out.ToSpend, out.Left, out.OtherIncome = f.Salary, f.ToSpend, f.Left, f.OtherIncome
+		if i == 0 {
+			rep.Flow = f
+		}
 		rep.Trend = append(rep.Trend, out)
 	}
+	rep.Average = average(rep.Trend, cur, first)
 
 	if rep.Categories == nil {
 		rep.Categories = []Category{}
@@ -817,9 +864,6 @@ func standouts(this []Row, hist []float64, sizes map[string][]float64, seen map[
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Amount > out[j].Amount })
-	if len(out) > maxStand {
-		out = out[:maxStand]
-	}
 	return line, out
 }
 

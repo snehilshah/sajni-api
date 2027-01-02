@@ -280,6 +280,10 @@ func TestRecurringEverydayAndStandouts(t *testing.T) {
 			t.Fatalf("standout %d: %+v, want %+v", i, s, w)
 		}
 	}
+	// What the month made up carries the same reasons, everyday only.
+	if m := r.MadeUp; m.Top[0].Title != "Souled Store" || m.Top[0].Reason != "First time here" || m.Top[1].Title != "Martin Garrix Concert" || round(m.TopTotal+m.Rest) != r.Everyday {
+		t.Fatalf("made up: %+v", m)
+	}
 	if !r.Standouts[1].Recurring || r.Standouts[0].Recurring {
 		t.Fatalf("recurring flags: %+v", r.Standouts)
 	}

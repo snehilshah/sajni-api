@@ -25,15 +25,23 @@ type RecurringCycle struct {
 	Last   *float64 `json:"last"`
 }
 
-// Build is the whole month report: Compute plus the month's recurring cycles.
+// Build is the whole month report: Compute plus the month's recurring cycles
+// and, while the month runs, what they say is still to come.
 func Build(ctx context.Context, d *db.DB, uid string, month, now time.Time) (Report, error) {
 	rows, first, err := Load(ctx, d, uid, month)
 	if err != nil {
 		return Report{}, err
 	}
 	rep := Compute(rows, month, now, first)
-	rep.RecurringItems, err = LoadRecurring(ctx, d, uid, month, now)
-	return rep, err
+	if rep.RecurringItems, err = LoadRecurring(ctx, d, uid, month, now); err != nil || !rep.Current {
+		return rep, err
+	}
+	salary, own, err := loadExpected(ctx, d, uid, month)
+	if err != nil {
+		return rep, err
+	}
+	rep.applyExpected(salary, recurringToCome(rep.RecurringItems, own))
+	return rep, nil
 }
 
 // LoadRecurring lists the cycles due in month: every recorded payment whose
