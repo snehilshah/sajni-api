@@ -58,13 +58,14 @@ func TestCardBillsAPI(t *testing.T) {
 		}
 		return out
 	}
+	ist, _ := time.LoadLocation("Asia/Kolkata")
+	defer func() { cardBillNow = time.Now }()
+	cardBillNow = func() time.Time { return time.Date(2026, 12, 10, 10, 0, 0, 0, ist) }
 	cards := get()
 	if len(cards) != 1 || len(cards[0].Bills) != 1 || cards[0].Bills[0].Amount != 9568 || cards[0].Bills[0].DueDate != "2026-12-16" || cards[0].Owed != 9590 {
 		t.Fatalf("cards: %+v", cards)
 	}
 
-	ist, _ := time.LoadLocation("Asia/Kolkata")
-	defer func() { cardBillNow = time.Now }()
 	alerts := func(kind string) (n int) {
 		d.QueryRow(`SELECT COUNT(*) FROM fin_card_bill_alerts WHERE account_id = $1 AND kind = $2`, card, kind).Scan(&n)
 		return

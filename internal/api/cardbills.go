@@ -27,7 +27,7 @@ func listCardBills(deps Deps) http.HandlerFunc {
 			acct = n
 		}
 		loc := userLocation(d, uid)
-		out, err := db.ListCardBills(r.Context(), d, uid, acct, time.Now(), loc)
+		out, err := db.ListCardBills(r.Context(), d, uid, acct, cardBillNow(), loc)
 		if err != nil {
 			internalError(w, r, "list card bills", err)
 			return
@@ -36,7 +36,7 @@ func listCardBills(deps Deps) http.HandlerFunc {
 	}
 }
 
-// cardBillNow is the clock the card bill reminders read (tests set it).
+// cardBillNow is the clock card bills and their reminders read (tests set it).
 var cardBillNow = time.Now
 
 // cardBillAlertDays: a card bill's heads-up comes this many days before it's due.
