@@ -143,10 +143,10 @@ func planMeta(kind string, id int64, title, date string) map[string]any {
 // weekly and month goals monthly, every `interval`.
 func taskRepeatSchema() *genai.Schema {
 	return obj(map[string]*genai.Schema{
-		"frequency":    str("'daily' | 'weekly' | 'monthly' | 'yearly'. Week tasks take 'weekly', month goals 'monthly'."),
+		"frequency":    strEnum("'daily' | 'weekly' | 'monthly' | 'yearly'. Week tasks take 'weekly', month goals 'monthly'.", "daily", "weekly", "monthly", "yearly"),
 		"interval":     intg("Every N frequency units; default 1."),
 		"weekdays":     arrayOf(intg("0=Sunday through 6=Saturday."), "For weekly day tasks: the days, e.g. [1,2,3,4,5] for workdays."),
-		"monthly_mode": str("For monthly day tasks: 'date' or 'weekday'."),
+		"monthly_mode": strEnum("For monthly day tasks: 'date' or 'weekday'.", "date", "weekday"),
 		"month_day":    intg("For monthly date rules: 1 through 31."),
 		"weekday":      intg("For monthly weekday rules: 0=Sunday through 6=Saturday."),
 		"ordinal":      intg("For monthly weekday rules: 1 through 5, or -1 for last."),

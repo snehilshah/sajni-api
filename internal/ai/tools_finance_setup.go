@@ -22,7 +22,7 @@ func financeSetupTools(d *db.DB) []Tool {
 	acctProps := func() map[string]*genai.Schema {
 		return map[string]*genai.Schema{
 			"name":            str("Account name, e.g. 'ICICI Savings', 'Slice card'."),
-			"type":            str("'savings' | 'salary' | 'credit_card' | 'investment' (a broker or trading account) | 'cash' (cash, wallets, UPI Lite)."),
+			"type":            strEnum("'savings' | 'salary' | 'credit_card' | 'investment' (a broker or trading account) | 'cash' (cash, wallets, UPI Lite).", "savings", "salary", "credit_card", "investment", "cash"),
 			"institution":     str("Bank or provider, e.g. 'ICICI'."),
 			"opening_balance": num("Balance on the day tracking starts in Sajni. A credit card's is what was owed, as a negative number."),
 			"credit_limit":    num("Credit card only."),
@@ -75,12 +75,12 @@ func financeSetupTools(d *db.DB) []Tool {
 			Mutating:    true,
 			Schema: obj(map[string]*genai.Schema{
 				"name":            str("Required, e.g. 'JPL IPO', 'HDFC FD'."),
-				"type":            str("'sip' | 'rd' | 'fd' | 'other' (shares, IPOs, gold, anything else). Default 'other'."),
+				"type":            strEnum("'sip' | 'rd' | 'fd' | 'other' (shares, IPOs, gold, anything else). Default 'other'.", "sip", "rd", "fd", "other"),
 				"account_id":      intg("Optional: the account it is paid from."),
 				"invested_amount": num("Optional: money already in it before tracking. Default 0."),
 				"current_value":   num("Optional: what it is worth now. Defaults to invested_amount."),
 				"monthly_amount":  num("Optional: per-cycle amount for an SIP or RD."),
-				"frequency":       str("'monthly' | 'quarterly' | 'yearly' | 'lumpsum'. Default monthly for sip/rd, else lumpsum."),
+				"frequency":       strEnum("'monthly' | 'quarterly' | 'yearly' | 'lumpsum'. Default monthly for sip/rd, else lumpsum.", "monthly", "quarterly", "yearly", "lumpsum"),
 				"start_date":      str("Optional ISO date."),
 				"maturity_date":   str("Optional ISO date."),
 				"expected_return": num("Optional yearly return in percent (FD/RD interest rate)."),

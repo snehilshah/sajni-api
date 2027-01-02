@@ -41,7 +41,7 @@ func owedTools(d *db.DB) []Tool {
 			Schema: obj(with(map[string]*genai.Schema{
 				"person":         str("Required. Who the user owes."),
 				"transaction_id": intg("An existing income transaction to mark. Omit to record a new one."),
-				"account_id":     intg("For a new one: the account the money came into (list_accounts). With no_money_moved, any account; its balance doesn't change."),
+				"account_id":     intg("For a new one: the account the money came into (list_finance_accounts). With no_money_moved, any account; its balance doesn't change."),
 				"amount":         num("For a new one: the amount."),
 				"description":    str("For a new one: a title, e.g. 'From Papa for shares'."),
 				"note":           str("Optional note."),
@@ -97,7 +97,7 @@ func owedTools(d *db.DB) []Tool {
 			Schema: obj(with(map[string]*genai.Schema{
 				"borrower":    str("Required. Who owes the user."),
 				"amount":      num("Required."),
-				"account_id":  intg("Required. Any of the user's accounts (list_accounts); its balance doesn't change."),
+				"account_id":  intg("Required. Any of the user's accounts (list_finance_accounts); its balance doesn't change."),
 				"description": str("A title. Defaults to 'Owed before Sajni'."),
 				"note":        str("Optional note."),
 			}), "borrower", "amount", "account_id"),
@@ -118,7 +118,7 @@ func ownAccount(ctx context.Context, d *db.DB, uid string, id int64) error {
 	var ok bool
 	d.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM fin_accounts WHERE id = $1 AND user_id = $2)`, id, uid).Scan(&ok)
 	if !ok {
-		return fmt.Errorf("account %d not found (list_accounts)", id)
+		return fmt.Errorf("account %d not found (list_finance_accounts)", id)
 	}
 	return nil
 }

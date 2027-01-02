@@ -63,6 +63,9 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("failed to initialize AI service")
 	}
+	if aiSvc != nil {
+		aiSvc.AppURL = cfg.Auth.AppURL
+	}
 
 	pushSvc, err := push.New(ctx, cfg.Push)
 	if err != nil {
